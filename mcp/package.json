@@ -1,0 +1,16 @@
+
+{
+  "name": "jasmeet-ai-connect",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.39.0",
+    "express": "^4.21.2",
+    "cors": "^2.8.5",
+    "multer": "^2.0.2"
+  }
+}
