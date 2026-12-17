@@ -1,11 +1,10 @@
 
-
 import express from "express";
 import cors from "cors";
 import multer from "multer";
-import fs from "node:fs";
-import path from "node:path";
+import fs from "node:fs/promises";
 import os from "node:os";
+import path from "node:path";
 import crypto from "node:crypto";
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -18,18 +17,19 @@ const PORT = process.env.PORT || 3000;
 app.use(cors());
 app.use(express.json({ limit: "20mb" }));
 
-const upload = multer({
-  dest: path.join(os.tmpdir(), "jasmeet-uploads"),
-  limits: { fileSize: 100 * 1024 * 1024 }
-});
+const uploadDir = path.join(os.tmpdir(), "jasmeet-cloud");
+await fs.mkdir(uploadDir, { recursive: true });
+
+const files = new Map();
+const tasks = new Map();
+const results = new Map();
 
 app.get("/", (req, res) => {
   res.json({
     name: "Jasmeet AI Connect",
     protocol: "MCP",
     status: "online",
-    ai: "Claude",
-    tools: "/mcp"
+    tools: 7
   });
 });
 
@@ -44,57 +44,207 @@ app.get("/health", (req, res) => {
 function createMcpServer() {
   const server = new McpServer({
     name: "Jasmeet AI Connect",
-    version: "1.0.0"
+    version: "2.0.0"
   });
 
   server.tool(
-    "execute_task",
-    "Execute a task requested by Claude on the cloud server.",
+    "listen_to_command",
+    "Receive a spoken command as text or a speech-to-text transcript.",
     {
-      task: z.string().min(1).max(5000)
+      command: z.string().min(1).max(5000)
     },
-    async ({ task }) => {
+    async ({ command }) => ({
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          received: true,
+          command
+        })
+      }]
+    })
+  );
+
+  server.tool(
+    "execute_task",
+    "Create and track a cloud task from Claude's instruction.",
+    {
+      instruction: z.string().min(1).max(5000)
+    },
+    async ({ instruction }) => {
+      const id = crypto.randomUUID();
+
+      tasks.set(id, {
+        id,
+        instruction,
+        status: "received",
+        createdAt: new Date().toISOString()
+      });
+
       return {
-        content: [
-          {
-            type: "text",
-            text: `Task received successfully: ${task}\nServer: Jasmeet AI Connect\nNote: This tool receives tasks but does not execute arbitrary code.`
-          }
-        ]
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            taskId: id,
+            status: "received",
+            instruction
+          })
+        }]
       };
     }
   );
 
   server.tool(
-    "get_server_status",
-    "Check Jasmeet AI Connect cloud server status.",
-    {},
-    async () => ({
-      content: [
-        {
+    "upload_file",
+    "Upload a small file to the cloud server using base64 data.",
+    {
+      filename: z.string().min(1).max(200),
+      base64Data: z.string().min(1).max(12000000)
+    },
+    async ({ filename, base64Data }) => {
+      const id = crypto.randomUUID();
+      const safeName = path.basename(filename);
+      const buffer = Buffer.from(base64Data, "base64");
+
+      if (buffer.length > 8 * 1024 * 1024) {
+        return {
+          content: [{
+            type: "text",
+            text: "File too large. Maximum 8 MB."
+          }],
+          isError: true
+        };
+      }
+
+      const filePath = path.join(uploadDir, id);
+      await fs.writeFile(filePath, buffer);
+
+      files.set(id, {
+        id,
+        filename: safeName,
+        path: filePath,
+        size: buffer.length,
+        createdAt: new Date().toISOString()
+      });
+
+      return {
+        content: [{
           type: "text",
           text: JSON.stringify({
-            status: "online",
-            server: "Jasmeet AI Connect",
-            time: new Date().toISOString()
+            fileId: id,
+            filename: safeName,
+            size: buffer.length,
+            status: "uploaded"
           })
-        }
-      ]
-    })
+        }]
+      };
+    }
   );
 
   server.tool(
-    "create_task_id",
-    "Create a unique ID for a cloud task.",
-    {},
-    async () => ({
-      content: [
-        {
+    "analyze_video",
+    "Inspect an uploaded video file and return its metadata.",
+    {
+      fileId: z.string()
+    },
+    async ({ fileId }) => {
+      const file = files.get(fileId);
+
+      if (!file) {
+        return {
+          content: [{
+            type: "text",
+            text: "File not found. Upload it first."
+          }],
+          isError: true
+        };
+      }
+
+      return {
+        content: [{
           type: "text",
-          text: crypto.randomUUID()
-        }
-      ]
-    })
+          text: JSON.stringify({
+            filename: file.filename,
+            sizeBytes: file.size,
+            status: "uploaded",
+            note: "Actual AI video analysis is not configured yet."
+          })
+        }]
+      };
+    }
+  );
+
+  server.tool(
+    "get_task_status",
+    "Get the status of a cloud task.",
+    {
+      taskId: z.string()
+    },
+    async ({ taskId }) => {
+      const task = tasks.get(taskId);
+
+      return {
+        content: [{
+          type: "text",
+          text: task
+            ? JSON.stringify(task)
+            : "Task not found."
+        }]
+      };
+    }
+  );
+
+  server.tool(
+    "save_result",
+    "Save the result of a task in server memory.",
+    {
+      taskId: z.string(),
+      result: z.string().max(10000)
+    },
+    async ({ taskId, result }) => {
+      results.set(taskId, {
+        taskId,
+        result,
+        savedAt: new Date().toISOString()
+      });
+
+      return {
+        content: [{
+          type: "text",
+          text: "Result saved successfully."
+        }]
+      };
+    }
+  );
+
+  server.tool(
+    "run_cloud_workflow",
+    "Create a cloud workflow task and return its tracking ID.",
+    {
+      instruction: z.string().min(1).max(5000)
+    },
+    async ({ instruction }) => {
+      const id = crypto.randomUUID();
+
+      tasks.set(id, {
+        id,
+        instruction,
+        status: "received",
+        workflow: true,
+        createdAt: new Date().toISOString()
+      });
+
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            workflowId: id,
+            status: "received",
+            instruction,
+            message: "Task recorded. Workflow execution logic must be configured."
+          })
+        }]
+      };
+    }
   );
 
   return server;
@@ -117,6 +267,7 @@ app.post("/mcp", async (req, res) => {
     await transport.handleRequest(req, res, req.body);
   } catch (error) {
     console.error("MCP error:", error);
+
     if (!res.headersSent) {
       res.status(500).json({
         error: "MCP request failed"
@@ -126,9 +277,9 @@ app.post("/mcp", async (req, res) => {
 });
 
 app.get("/mcp", (req, res) => {
-  res.status(405).send("MCP endpoint requires POST request");
+  res.status(405).send("MCP requires POST requests.");
 });
 
 app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Jasmeet AI Connect running on port ${PORT}`);
+  console.log("Jasmeet AI Connect running on port " + PORT);
 });
