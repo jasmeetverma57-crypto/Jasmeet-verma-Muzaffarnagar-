@@ -15,7 +15,24 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(cors());
-app.use(express.json({ limit: "20mb" }));
+// Only requests with the correct MCP_AUTH_TOKEN can use /mcp.
+function requireAccessToken(req, res, next) {
+  const expected = process.env.MCP_AUTH_TOKEN || "";
+  if (!expected) {
+    return res.status(503).json({ error: "MCP_AUTH_TOKEN is not configured in Render." });
+  }
+
+  const auth = req.get("authorization") || "";
+  const provided = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  const a = Buffer.from(expected);
+  const b = Buffer.from(provided);
+
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return res.status(401).json({ error: "Invalid access token." });
+  }
+
+  next();
+}
 
 const uploadDir = path.join(os.tmpdir(), "jasmeet-cloud");
 await fs.mkdir(uploadDir, { recursive: true });
@@ -37,6 +54,7 @@ app.get("/health", (req, res) => {
   res.json({
     status: "OK",
     mcp: true,
+    accessTokenConfigured: Boolean(process.env.MCP_AUTH_TOKEN),
     timestamp: new Date().toISOString()
   });
 });
@@ -250,7 +268,7 @@ function createMcpServer() {
   return server;
 }
 
-app.post("/mcp", async (req, res) => {
+app.post("/mcp", requireAccessToken, express.json({ limit: "20mb" }), async (req, res) => {
   try {
     const server = createMcpServer();
 
