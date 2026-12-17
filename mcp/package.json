@@ -4,15 +4,19 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "main": "server.js",
+  "description": "Jasmeet AI Connect MCP Cloud Server",
   "scripts": {
     "start": "node server.js"
   },
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "dependencies": {
-    "@google/genai": "^2.0.0",
-    "@modelcontextprotocol/sdk": "^1.0.0",
-    "zod": "^3.25.0",
-    "express": "^4.21.2",
-    "cors": "^2.8.5",
-    "multer": "^2.0.2"
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "cors": "2.8.6",
+    "express": "5.3.0",
+    "multer": "2.5.0",
+    "zod": "4.6.7"
   }
 }
