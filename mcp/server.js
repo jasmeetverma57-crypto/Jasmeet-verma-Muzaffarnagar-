@@ -1,520 +1,319 @@
+// ===== JASMEET AI CONNECT OAUTH SYSTEM =====
 
-import express from "express";
-import cors from "cors";
-import multer from "multer";
-import crypto from "node:crypto";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
+app.use(express.urlencoded({ extended: false }));
 
-import {
-  GoogleGenAI,
-  createPartFromUri,
-  createUserContent
-} from "@google/genai";
+const BASE_URL = process.env.BASE_URL ||
+  "https://jasmeet-verma-muzaffarnagar-r35c.onrender.com";
 
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { z } from "zod";
+const oauthClients = new Map();
+const oauthCodes = new Map();
+const oauthTokens = new Map();
 
-const app = express();
-const PORT = process.env.PORT || 3000;
-const MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
-
-app.use(cors());
-app.use(express.json({ limit: "2mb" }));
-
-const gemini = process.env.GEMINI_API_KEY
-  ? new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY })
-  : null;
-
-// Temporary upload folder. Uploaded videos are deleted after analysis.
-const uploadDir = path.join(os.tmpdir(), "jasmeet-ai-connect");
-fs.mkdirSync(uploadDir, { recursive: true });
-
-const VIDEO_MIME_BY_EXT = {
-  ".mp4": "video/mp4",
-  ".mov": "video/quicktime",
-  ".webm": "video/webm",
-  ".avi": "video/x-msvideo",
-  ".mpeg": "video/mpeg",
-  ".mpg": "video/mpeg",
-  ".wmv": "video/x-ms-wmv",
-  ".flv": "video/x-flv",
-  ".3gp": "video/3gpp"
-};
-
-// Shared access token protects both the upload API and MCP endpoint.
-function requireAccessToken(req, res, next) {
-  const expected = process.env.MCP_AUTH_TOKEN;
-  const auth = req.get("authorization") || "";
-  const provided = auth.startsWith("Bearer ")
-    ? auth.slice(7)
-    : "";
-
-  if (!expected) {
-    return res.status(503).json({
-      error: "MCP_AUTH_TOKEN is not configured in Render."
-    });
-  }
-
-  const expectedBuffer = Buffer.from(expected);
-  const providedBuffer = Buffer.from(provided);
-
-  const valid =
-    providedBuffer.length === expectedBuffer.length &&
-    expectedBuffer.length > 0 &&
-    crypto.timingSafeEqual(expectedBuffer, providedBuffer);
-
-  if (!valid) {
-    return res.status(401).json({
-      error: "Invalid access token."
-    });
-  }
-
-  next();
-}
-
-const upload = multer({
-  dest: uploadDir,
-  limits: {
-    fileSize: 100 * 1024 * 1024,
-    files: 1
-  },
-  fileFilter(req, file, callback) {
-    const ext = path.extname(file.originalname).toLowerCase();
-
-    if (VIDEO_MIME_BY_EXT[ext] || file.mimetype.startsWith("video/")) {
-      return callback(null, true);
-    }
-
-    callback(new Error("Please upload a supported video file."));
-  }
-});
-
-function wait(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-async function waitForVideoProcessing(file) {
-  const deadline = Date.now() + 10 * 60 * 1000;
-  let currentFile = file;
-
-  while (String(currentFile.state || "").toUpperCase() !== "ACTIVE") {
-    const state = String(currentFile.state || "").toUpperCase();
-
-    if (state === "FAILED") {
-      throw new Error("Gemini could not process this video.");
-    }
-
-    if (Date.now() > deadline) {
-      throw new Error("Video processing timed out. Try a shorter video.");
-    }
-
-    await wait(5000);
-    currentFile = await gemini.files.get({
-      name: currentFile.name
-    });
-  }
-
-  return currentFile;
-}
-
-const analysisPrompt = `
-You are a professional YouTube Shorts video editor.
-
-Analyze the uploaded video, including its visual scenes and audible speech.
-
-Return a useful editing report with these sections:
-
-1. VIDEO SUMMARY
-Explain what happens in the video.
-
-2. SPEECH TRANSCRIPT
-Write the spoken words in their original language.
-Add approximate timestamps.
-Never invent words. Mark unclear speech as [unclear].
-
-3. CAPTIONS
-Create accurate, short subtitle lines matching the speech.
-Keep captions readable and preserve the speaker's meaning.
-Suggest emphasis for important words.
-
-4. SCENE-BY-SCENE ANALYSIS
-Describe important visual changes with approximate timestamps.
-
-5. EDITING PLAN
-Suggest unnecessary pauses, possible cuts, zooms, transitions
-and places where supporting visuals would help.
-Do not suggest cuts that remove important meaning.
-
-6. SHORTS HOOK
-Suggest a strong opening hook based on the actual video.
-
-7. AUDIO
-Describe voice clarity, background noise and suitable music or sound effects.
-
-8. FINAL EDITING TIMELINE
-Give an ordered timeline with approximate timestamps and instructions.
-
-Be honest about uncertainty. Do not claim exact timestamps when they
-cannot be determined reliably.
-`;
-
-const uploadPage = `<!doctype html>
-<html lang="en">
+const OAUTH_PAGE = `<!doctype html>
+<html>
 <head>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Jasmeet AI Connect - Video Analyzer</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Jasmeet AI Connect</title>
 <style>
-body {
-  font-family: Arial, sans-serif;
-  background: #101522;
-  color: white;
-  margin: 0;
-  padding: 22px;
-}
-main {
-  max-width: 650px;
-  margin: 30px auto;
-  background: #1b2435;
-  padding: 22px;
-  border-radius: 16px;
-}
-h1 { font-size: 25px; }
-p { color: #cbd5e1; line-height: 1.5; }
-input, button {
-  box-sizing: border-box;
-  width: 100%;
-  padding: 14px;
-  margin: 10px 0;
-  border-radius: 9px;
-  border: 1px solid #526079;
-  font-size: 16px;
-}
-input { background: #fff; color: #111; }
-button {
-  background: #d8b45a;
-  color: #111;
-  border: 0;
-  font-weight: bold;
-}
-button:disabled { opacity: .5; }
-#status { white-space: pre-wrap; }
-pre {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  background: #0d1320;
-  padding: 15px;
-  border-radius: 10px;
-  line-height: 1.5;
-}
-small { color: #bac5d8; }
+body{background:#101522;color:white;font-family:Arial;padding:20px}
+main{max-width:420px;margin:40px auto;background:#202b40;padding:25px;border-radius:18px}
+input,button{width:100%;padding:14px;margin:9px 0;box-sizing:border-box;border-radius:8px}
+input{background:white;color:black}
+button{background:#d8b45a;border:0;font-weight:bold}
+p{color:#cbd5e1}
 </style>
 </head>
 <body>
 <main>
-<h1>🎬 Jasmeet AI Video Analyzer</h1>
-<p>Video upload karo. Gemini visuals aur audio analyze karke captions aur editing suggestions dega.</p>
+<h2>Jasmeet AI Connect</h2>
+<p>Register ya login karke Claude ko apne MCP server se authorize karo.</p>
 
-<form id="videoForm">
-<label>Access token</label>
-<input id="token" type="password" placeholder="Apna Render MCP_AUTH_TOKEN dalo" required>
+<input id="email" type="email" placeholder="Email address">
+<input id="password" type="password" placeholder="Password">
 
-<label>Select video</label>
-<input id="video" type="file"
-  accept="video/mp4,video/quicktime,video/webm,video/x-msvideo,video/*"
-  required>
+<button onclick="signup()">Create Account</button>
+<button onclick="login()">Login</button>
+<button onclick="approve()">Authorize Claude</button>
 
-<small>Maximum upload size: 100 MB. MP4 video recommended.</small>
-<button id="submitButton" type="submit">Upload & Analyze Video</button>
-</form>
-
-<p id="status"></p>
-<pre id="result" hidden></pre>
+<p id="msg"></p>
 </main>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script>
-const form = document.getElementById("videoForm");
-const statusBox = document.getElementById("status");
-const resultBox = document.getElementById("result");
-const button = document.getElementById("submitButton");
+const sb = supabase.createClient(
+  ${JSON.stringify(process.env.SUPABASE_URL || "")},
+  ${JSON.stringify(process.env.SUPABASE_ANON_KEY || "")}
+);
 
-form.addEventListener("submit", async function(event) {
-  event.preventDefault();
+let session = null;
 
-  const file = document.getElementById("video").files[0];
-  const token = document.getElementById("token").value;
+async function signup(){
+  const email=document.getElementById("email").value;
+  const password=document.getElementById("password").value;
 
-  if (!file) {
-    statusBox.textContent = "Please select a video.";
+  const {data,error}=await sb.auth.signUp({email,password});
+
+  document.getElementById("msg").textContent =
+    error ? error.message :
+    "Email verification link check karo. Verify hone ke baad login karo.";
+
+  session=data.session;
+}
+
+async function login(){
+  const email=document.getElementById("email").value;
+  const password=document.getElementById("password").value;
+
+  const {data,error}=await sb.auth.signInWithPassword({email,password});
+
+  if(error){
+    document.getElementById("msg").textContent=error.message;
     return;
   }
 
-  if (file.size > 100 * 1024 * 1024) {
-    statusBox.textContent = "Video 100 MB se chhoti honi chahiye.";
+  session=data.session;
+  document.getElementById("msg").textContent="Login successful. Ab Authorize Claude dabao.";
+}
+
+async function approve(){
+  if(!session){
+    document.getElementById("msg").textContent="Pehle login karo.";
     return;
   }
 
-  const formData = new FormData();
-  formData.append("video", file);
+  const params=new URLSearchParams(location.search);
 
-  button.disabled = true;
-  resultBox.hidden = true;
-  statusBox.textContent =
-    "Video upload ho rahi hai. Gemini processing mein kuch samay lag sakta hai...";
+  const body={
+    client_id:params.get("client_id"),
+    redirect_uri:params.get("redirect_uri"),
+    state:params.get("state"),
+    code_challenge:params.get("code_challenge"),
+    code_challenge_method:params.get("code_challenge_method"),
+    response_type:params.get("response_type"),
+    supabase_token:session.access_token
+  };
 
-  try {
-    const response = await fetch("/api/analyze-video", {
-      method: "POST",
-      headers: {
-        "Authorization": "Bearer " + token
-      },
-      body: formData
-    });
+  const r=await fetch("/oauth/approve",{
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify(body)
+  });
 
-    const data = await response.json();
+  const data=await r.json();
 
-    if (!response.ok) {
-      throw new Error(data.error || "Video analysis failed.");
-    }
-
-    statusBox.textContent = "✅ Analysis complete!";
-    resultBox.textContent = data.analysis;
-    resultBox.hidden = false;
-  } catch (error) {
-    statusBox.textContent = "Error: " + error.message;
-  } finally {
-    button.disabled = false;
+  if(!r.ok){
+    document.getElementById("msg").textContent=data.error;
+    return;
   }
-});
+
+  location.href=data.redirect;
+}
 </script>
 </body>
 </html>`;
 
-app.get("/", (req, res) => {
-  res.json({
-    name: "Jasmeet AI Connect",
-    protocol: "MCP",
-    status: "online",
-    videoUpload: "/upload"
+function oauthError(res, status, error, description) {
+  return res.status(status).json({
+    error,
+    error_description: description
   });
-});
-
-app.get("/health", (req, res) => {
-  res.json({
-    status: "OK",
-    gemini: Boolean(gemini),
-    accessTokenConfigured: Boolean(process.env.MCP_AUTH_TOKEN)
-  });
-});
-
-app.get("/upload", (req, res) => {
-  res.type("html").send(uploadPage);
-});
-
-// Mobile browser video upload and AI analysis.
-app.post(
-  "/api/analyze-video",
-  requireAccessToken,
-  upload.single("video"),
-  async (req, res) => {
-    let geminiFile = null;
-    const localPath = req.file?.path;
-
-    try {
-      if (!gemini) {
-        return res.status(503).json({
-          error: "GEMINI_API_KEY is missing in Render."
-        });
-      }
-
-      if (!req.file) {
-        return res.status(400).json({
-          error: "Please select a video first."
-        });
-      }
-
-      const ext = path.extname(req.file.originalname).toLowerCase();
-      const mimeType =
-        VIDEO_MIME_BY_EXT[ext] ||
-        req.file.mimetype;
-
-      geminiFile = await gemini.files.upload({
-        file: localPath,
-        config: {
-          mimeType,
-          displayName: path.basename(req.file.originalname).slice(0, 100)
-        }
-      });
-
-      geminiFile = await waitForVideoProcessing(geminiFile);
-
-      const response = await gemini.models.generateContent({
-        model: MODEL,
-        contents: createUserContent([
-          createPartFromUri(
-            geminiFile.uri,
-            geminiFile.mimeType || mimeType
-          ),
-          analysisPrompt
-        ]),
-        config: {
-          temperature: 0.2,
-          maxOutputTokens: 6000
-        }
-      });
-
-      res.json({
-        success: true,
-        filename: req.file.originalname,
-        model: MODEL,
-        analysis: response.text || "No analysis text received."
-      });
-    } catch (error) {
-      console.error("Video analysis error:", error);
-
-      if (!res.headersSent) {
-        res.status(500).json({
-          error: error.message || "Video analysis failed."
-        });
-      }
-    } finally {
-      if (geminiFile?.name && gemini) {
-        try {
-          await gemini.files.delete({
-            name: geminiFile.name
-          });
-        } catch (error) {
-          console.error("Gemini file cleanup error:", error.message);
-        }
-      }
-
-      if (localPath) {
-        try {
-          await fs.promises.unlink(localPath);
-        } catch {}
-      }
-    }
-  }
-);
-
-// MCP server tools.
-function createMcpServer() {
-  const server = new McpServer({
-    name: "jasmeet-ai-connect",
-    version: "1.0.0"
-  });
-
-  server.registerTool(
-    "ask_gemini",
-    {
-      description: "Ask Google Gemini an AI question.",
-      inputSchema: {
-        question: z.string().min(1).max(10000)
-      }
-    },
-    async ({ question }) => {
-      if (!gemini) {
-        throw new Error("GEMINI_API_KEY is missing.");
-      }
-
-      const result = await gemini.models.generateContent({
-        model: MODEL,
-        contents: question
-      });
-
-      return {
-        content: [{
-          type: "text",
-          text: result.text || "No response received."
-        }]
-      };
-    }
-  );
-
-  server.registerTool(
-    "analyze_code",
-    {
-      description: "Analyze and explain source code using Gemini.",
-      inputSchema: {
-        code: z.string().min(1).max(100000),
-        question: z.string().max(10000).default("Explain this code.")
-      }
-    },
-    async ({ code, question }) => {
-      if (!gemini) {
-        throw new Error("GEMINI_API_KEY is missing.");
-      }
-
-      const result = await gemini.models.generateContent({
-        model: MODEL,
-        contents: question + "\n\nSource code:\n" + code
-      });
-
-      return {
-        content: [{
-          type: "text",
-          text: result.text || "No response received."
-        }]
-      };
-    }
-  );
-
-  return server;
 }
 
-app.post("/mcp", requireAccessToken, async (req, res) => {
-  const server = createMcpServer();
-  const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: undefined
+// OAuth protected resource discovery
+app.get("/.well-known/oauth-protected-resource", (req,res)=>{
+  res.json({
+    resource: BASE_URL + "/mcp",
+    authorization_servers: [BASE_URL],
+    bearer_methods_supported: ["header"],
+    scopes_supported: ["mcp"]
+  });
+});
+
+// OAuth authorization server discovery
+app.get("/.well-known/oauth-authorization-server", (req,res)=>{
+  res.json({
+    issuer: BASE_URL,
+    authorization_endpoint: BASE_URL + "/authorize",
+    token_endpoint: BASE_URL + "/oauth/token",
+    registration_endpoint: BASE_URL + "/oauth/register",
+    response_types_supported: ["code"],
+    grant_types_supported: ["authorization_code","refresh_token"],
+    code_challenge_methods_supported: ["S256"],
+    token_endpoint_auth_methods_supported: ["none"],
+    scopes_supported: ["mcp","offline_access"]
+  });
+});
+
+// Claude DCR client registration
+app.post("/oauth/register", (req,res)=>{
+  const name = req.body.client_name || "MCP Client";
+  const redirects = req.body.redirect_uris;
+
+  if(!Array.isArray(redirects) || redirects.length === 0){
+    return oauthError(res,400,"invalid_client_metadata","redirect_uris required");
+  }
+
+  const clientId = crypto.randomUUID();
+
+  oauthClients.set(clientId,{
+    client_id:clientId,
+    client_name:name,
+    redirect_uris:redirects,
+    token_endpoint_auth_method:"none"
   });
 
-  try {
-    await server.connect(transport);
-    await transport.handleRequest(req, res, req.body);
-  } catch (error) {
-    console.error("MCP error:", error);
+  res.status(201).json({
+    client_id:clientId,
+    client_name:name,
+    redirect_uris:redirects,
+    token_endpoint_auth_method:"none"
+  });
+});
 
-    if (!res.headersSent) {
-      res.status(500).json({
-        error: "MCP request failed."
-      });
+// Authorization login page
+app.get("/authorize",(req,res)=>{
+  const {
+    client_id,
+    redirect_uri,
+    response_type,
+    code_challenge,
+    code_challenge_method
+  }=req.query;
+
+  const client=oauthClients.get(client_id);
+
+  if(!client || !client.redirect_uris.includes(redirect_uri)){
+    return res.status(400).send("Unknown OAuth client or redirect URI.");
+  }
+
+  if(response_type!=="code" ||
+     !code_challenge ||
+     code_challenge_method!=="S256"){
+    return res.status(400).send("OAuth PKCE S256 required.");
+  }
+
+  res.type("html").send(OAUTH_PAGE);
+});
+
+// Login complete, authorize Claude
+app.post("/oauth/approve",async(req,res)=>{
+  const p=req.body;
+  const client=oauthClients.get(p.client_id);
+
+  if(!client || !client.redirect_uris.includes(p.redirect_uri)){
+    return oauthError(res,400,"invalid_client","Unknown client.");
+  }
+
+  if(!p.code_challenge || p.code_challenge_method!=="S256"){
+    return oauthError(res,400,"invalid_request","PKCE S256 required.");
+  }
+
+  try{
+    const check=await fetch(
+      process.env.SUPABASE_URL + "/auth/v1/user",
+      {
+        headers:{
+          "apikey":process.env.SUPABASE_ANON_KEY,
+          "Authorization":"Bearer "+p.supabase_token
+        }
+      }
+    );
+
+    if(!check.ok){
+      return oauthError(res,401,"login_required","Please login again.");
     }
-  } finally {
-    await transport.close();
-    await server.close();
-  }
-});
 
-app.get("/mcp", (req, res) => {
-  res.status(405)
-    .set("Allow", "POST")
-    .send("Use authenticated MCP POST requests.");
-});
+    const user=await check.json();
+    const code=crypto.randomBytes(32).toString("hex");
 
-app.delete("/mcp", (req, res) => {
-  res.status(405)
-    .set("Allow", "POST")
-    .send("Sessions are not supported.");
-});
-
-// Friendly upload and request errors.
-app.use((error, req, res, next) => {
-  console.error("Request error:", error.message);
-
-  if (error instanceof multer.MulterError &&
-      error.code === "LIMIT_FILE_SIZE") {
-    return res.status(413).json({
-      error: "Video size limit is 100 MB."
+    oauthCodes.set(code,{
+      client_id:p.client_id,
+      redirect_uri:p.redirect_uri,
+      code_challenge:p.code_challenge,
+      user_id:user.id,
+      expires:Date.now()+5*60*1000
     });
+
+    const callback=new URL(p.redirect_uri);
+    callback.searchParams.set("code",code);
+
+    if(p.state) callback.searchParams.set("state",p.state);
+
+    res.json({redirect:callback.toString()});
+
+  }catch(error){
+    console.error(error);
+    oauthError(res,500,"server_error","Authorization failed.");
+  }
+});
+
+// Exchange authorization code for access token
+app.post("/oauth/token",async(req,res)=>{
+  const {
+    grant_type,
+    code,
+    redirect_uri,
+    client_id,
+    code_verifier
+  }=req.body;
+
+  if(grant_type!=="authorization_code"){
+    return oauthError(res,400,"unsupported_grant_type","Use authorization_code.");
   }
 
-  res.status(400).json({
-    error: error.message || "Request failed."
+  const record=oauthCodes.get(code);
+
+  if(!record || record.expires<Date.now()){
+    oauthCodes.delete(code);
+    return oauthError(res,400,"invalid_grant","Code expired.");
+  }
+
+  if(record.client_id!==client_id ||
+     record.redirect_uri!==redirect_uri){
+    return oauthError(res,400,"invalid_grant","Client mismatch.");
+  }
+
+  const challenge=crypto
+    .createHash("sha256")
+    .update(code_verifier || "")
+    .digest("base64url");
+
+  if(challenge!==record.code_challenge){
+    return oauthError(res,400,"invalid_grant","PKCE verification failed.");
+  }
+
+  oauthCodes.delete(code);
+
+  const accessToken=crypto.randomBytes(32).toString("hex");
+
+  oauthTokens.set(accessToken,{
+    user_id:record.user_id,
+    client_id,
+    expires:Date.now()+60*60*1000
+  });
+
+  res.json({
+    access_token:accessToken,
+    token_type:"Bearer",
+    expires_in:3600,
+    scope:"mcp"
   });
 });
 
-app.listen(PORT, "0.0.0.0", () => {
-  console.log("Jasmeet AI Connect running on port " + PORT);
-});
+// MCP OAuth token validation
+function requireOAuthAccessToken(req,res,next){
+  const auth=req.get("authorization") || "";
+  const token=auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  const record=oauthTokens.get(token);
+
+  if(!record || record.expires<Date.now()){
+    return res.status(401)
+      .set("WWW-Authenticate",
+        'Bearer resource_metadata="' +
+        BASE_URL +
+        '/.well-known/oauth-protected-resource"')
+      .json({error:"OAuth login required."});
+  }
+
+  next();
+}
