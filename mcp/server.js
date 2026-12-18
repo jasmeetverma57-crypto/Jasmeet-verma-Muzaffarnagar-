@@ -2,12 +2,11 @@
 /**
  * Jasmeet AI Connect
  * Express + Groq + Whisper + Vision + FFmpeg + MCP
- * Node.js 20+ | ES Modules
+ * Node.js 20+
  *
- * Note:
- * - AI video analysis sampled frames par hota hai.
- * - Adobe assistant instructions deta hai, Premiere timeline directly control nahi karta.
- * - Uploads aur feedback temporary storage mein hain.
+ * Video AI analyzes sampled frames.
+ * Adobe assistant gives instructions, not direct Premiere control.
+ * Uploads and feedback are temporary.
  */
 
 import express from "express";
@@ -29,10 +28,8 @@ import { z } from "zod";
 const execFileAsync = promisify(execFile);
 const app = express();
 
-// ---------------- CONFIG ----------------
-
 const PORT = Number(process.env.PORT || 3000);
-const MCP_AUTH_TOKEN = process.env.MCP_AUTH_TOKEN || "";
+const AUTH_TOKEN = process.env.MCP_AUTH_TOKEN || "";
 const GROQ_API_KEY = process.env.GROQ_API_KEY || "";
 
 const TEXT_MODEL =
@@ -44,263 +41,231 @@ const VISION_MODEL =
 const WHISPER_MODEL =
   process.env.GROQ_WHISPER_MODEL || "whisper-large-v3-turbo";
 
-const UPLOAD_DIR = path.join(
-  os.tmpdir(),
-  "jasmeet-ai-connect"
+const UPLOAD_DIR = path.join(os.tmpdir(), "jasmeet-ai-connect");
+const MAX_UPLOAD_MB = Math.min(
+  Math.max(Number(process.env.MAX_UPLOAD_MB || 500), 25),
+  2048
+);
+const MAX_AUDIO_MB = Math.min(
+  Math.max(Number(process.env.GROQ_AUDIO_MAX_MB || 25), 5),
+  100
 );
 
-const MAX_UPLOAD_MB = Math.max(
-  25,
-  Math.min(Number(process.env.MAX_UPLOAD_MB || 500), 2048)
-);
-
-const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
-
-const GROQ_AUDIO_MAX_MB = Math.max(
-  5,
-  Math.min(Number(process.env.GROQ_AUDIO_MAX_MB || 25), 100)
-);
-
-const GROQ_AUDIO_MAX_BYTES =
-  GROQ_AUDIO_MAX_MB * 1024 * 1024;
-
-const MAX_FEEDBACK_ITEMS = 100;
-
-const groq = GROQ_API_KEY
-  ? new Groq({ apiKey: GROQ_API_KEY })
-  : null;
-
+const groq = GROQ_API_KEY ? new Groq({ apiKey: GROQ_API_KEY }) : null;
 const mediaFiles = new Map();
-const editingMemory = [];
+const feedbackMemory = [];
 
 await fs.mkdir(UPLOAD_DIR, { recursive: true });
 
-const allowedOrigins = (process.env.CORS_ORIGIN || "*")
-  .split(",")
-  .map((value) => value.trim())
-  .filter(Boolean);
-
-app.use(cors({
-  origin:
-    allowedOrigins.length === 1 && allowedOrigins[0] === "*"
-      ? "*"
-      : allowedOrigins,
-
-  methods: ["GET", "POST", "OPTIONS"],
-
-  allowedHeaders: [
-    "Content-Type",
-    "Authorization",
-    "X-API-Key",
-    "mcp-session-id",
-    "MCP-Protocol-Version",
-    "Accept"
-  ]
-}));
-
-app.use(express.json({ limit: "10mb" }));
 app.disable("x-powered-by");
+app.use(cors());
+app.use(express.json({ limit: "10mb" }));
 
 // ---------------- AUTH ----------------
 
-function safeTokenEquals(candidate, expected) {
-  if (!candidate || !expected) return false;
-
-  const a = Buffer.from(String(candidate));
-  const b = Buffer.from(String(expected));
-
-  return (
-    a.length === b.length &&
-    crypto.timingSafeEqual(a, b)
-  );
+function tokenMatches(a, b) {
+  if (!a || !b) return false;
+  const x = Buffer.from(String(a));
+  const y = Buffer.from(String(b));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
 }
 
 function requireAuth(req, res, next) {
-  if (!MCP_AUTH_TOKEN) {
+  if (!AUTH_TOKEN) {
     return res.status(503).json({
-      error:
-        "Server authentication is not configured. Add MCP_AUTH_TOKEN in Render Environment."
+      error: "MCP_AUTH_TOKEN Render Environment mein configure nahi hai."
     });
   }
 
-  const authHeader = req.headers.authorization || "";
-
-  const bearer = authHeader.startsWith("Bearer ")
-    ? authHeader.slice(7).trim()
-    : "";
+  const bearer = (req.headers.authorization || "")
+    .replace(/^Bearer\s+/i, "")
+    .trim();
 
   const apiKey = req.headers["x-api-key"] || "";
+  const queryKey = req.query.key || "";
 
-  const queryKey =
-    typeof req.query.key === "string"
-      ? req.query.key
-      : "";
-
-  const valid = [
-    bearer,
-    apiKey,
-    queryKey
-  ].some((candidate) =>
-    safeTokenEquals(candidate, MCP_AUTH_TOKEN)
-  );
-
-  if (!valid) {
-    return res.status(401).json({
-      error: "Unauthorized. Send the configured Bearer token."
-    });
+  if (![bearer, apiKey, queryKey].some((key) => tokenMatches(key, AUTH_TOKEN))) {
+    return res.status(401).json({ error: "Unauthorized" });
   }
 
   next();
 }
 
 function requireGroq() {
-  if (!groq) {
-    throw new Error(
-      "GROQ_API_KEY is missing. Add it in Render Environment."
-    );
-  }
+  if (!groq) throw new Error("GROQ_API_KEY configure nahi hai.");
 }
 
-// ---------------- FILE UPLOAD ----------------
+function getFile(fileId) {
+  const file = mediaFiles.get(fileId);
+  if (!file) {
+    throw new Error("File nahi mili. Pehle /upload se upload karo.");
+  }
+  return file;
+}
+
+// ---------------- UPLOAD ----------------
 
 const storage = multer.diskStorage({
-  destination: (_req, _file, callback) =>
-    callback(null, UPLOAD_DIR),
-
-  filename: (_req, file, callback) => {
-    const extension = path.extname(
-      file.originalname || ""
-    )
+  destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || "")
       .slice(0, 12)
-      .replace(/[^.a-zA-Z0-9]/g, "");
+      .replace(/[^a-zA-Z0-9.]/g, "");
 
-    callback(
-      null,
-      `${crypto.randomUUID()}${extension}`
-    );
+    cb(null, crypto.randomUUID() + ext);
   }
 });
 
 const upload = multer({
   storage,
-
   limits: {
-    fileSize: MAX_UPLOAD_BYTES,
+    fileSize: MAX_UPLOAD_MB * 1024 * 1024,
     files: 1
   },
-
-  fileFilter: (_req, file, callback) => {
-    const mime = file.mimetype || "";
-
-    const extension = path.extname(
-      file.originalname || ""
-    ).toLowerCase();
-
-    const supportedExtension =
-      /\.(mp4|mov|m4v|webm|mkv|avi|mp3|wav|m4a|aac|ogg|flac|mpeg|mpga|jpg|jpeg|png|webp)$/i
-        .test(extension);
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || "").toLowerCase();
+    const allowed =
+      /\.(mp4|mov|m4v|webm|mkv|avi|mp3|wav|m4a|aac|ogg|flac|mpeg|mpga|jpg|jpeg|png|webp)$/i.test(ext);
 
     if (
-      mime.startsWith("video/") ||
-      mime.startsWith("audio/") ||
-      mime.startsWith("image/") ||
-      mime === "application/octet-stream" ||
-      supportedExtension
+      file.mimetype.startsWith("video/") ||
+      file.mimetype.startsWith("audio/") ||
+      file.mimetype.startsWith("image/") ||
+      allowed ||
+      file.mimetype === "application/octet-stream"
     ) {
-      return callback(null, true);
+      return cb(null, true);
     }
 
-    callback(
-      new Error(
-        "Unsupported file type. Upload a video, audio or image file."
-      )
-    );
+    cb(new Error("Unsupported media file."));
   }
 });
 
-function getMediaFile(fileId) {
-  if (!fileId || typeof fileId !== "string") {
-    throw new Error("A valid fileId is required.");
-  }
-
-  const item = mediaFiles.get(fileId);
-
-  if (!item) {
-    throw new Error(
-      "File not found. Upload the file again; temporary uploads may disappear after a Render restart."
-    );
-  }
-
-  return item;
+function isVideo(file) {
+  return file.mimeType.startsWith("video/") ||
+    /\.(mp4|mov|m4v|webm|mkv|avi)$/i.test(file.originalName);
 }
 
-function isVideoFile(file) {
-  return (
-    (file.mimeType || "").startsWith("video/") ||
-    /\.(mp4|mov|m4v|webm|mkv|avi)$/i.test(
-      file.originalName || ""
-    )
-  );
+function isAudio(file) {
+  return file.mimeType.startsWith("audio/") ||
+    /\.(mp3|wav|m4a|aac|ogg|flac|mpeg|mpga)$/i.test(file.originalName);
 }
 
-function isAudioOrVideoFile(file) {
-  return (
-    (file.mimeType || "").startsWith("audio/") ||
-    isVideoFile(file) ||
-    /\.(mp3|wav|m4a|aac|ogg|flac|mpeg|mpga)$/i.test(
-      file.originalName || ""
-    )
-  );
-}
+// ---------------- GROQ TEXT ----------------
 
-// ---------------- GROQ AI ----------------
-
-async function generateText({
-  system,
-  prompt,
-  temperature = 0.35,
-  maxTokens = 3000
-}) {
+async function generateText({ system, prompt, maxTokens = 3000, temperature = 0.35 }) {
   requireGroq();
 
-  const completion =
-    await groq.chat.completions.create({
-      model: TEXT_MODEL,
+  const result = await groq.chat.completions.create({
+    model: TEXT_MODEL,
+    messages: [
+      {
+        role: "system",
+        content: system || "You are a professional video editing AI assistant."
+      },
+      { role: "user", content: prompt }
+    ],
+    temperature,
+    max_completion_tokens: maxTokens
+  });
 
-      messages: [
-        {
-          role: "system",
-          content:
-            system ||
-            "You are a professional video production and editing assistant. Be accurate and practical."
-        },
-        {
-          role: "user",
-          content: prompt
-        }
-      ],
-
-      temperature,
-      max_completion_tokens: maxTokens
-    });
-
-  return (
-    completion.choices?.[0]?.message?.content?.trim() ||
-    "The model returned an empty response."
-  );
+  return result.choices?.[0]?.message?.content?.trim() || "Empty AI response.";
 }
 
-// ---------------- WHISPER AUDIO ----------------
+// ---------------- FFMPEG HELPERS ----------------
+
+async function ffmpeg(args, timeout = 120000) {
+  if (!ffmpegPath) throw new Error("FFmpeg binary unavailable.");
+
+  return execFileAsync(ffmpegPath, args, {
+    timeout,
+    maxBuffer: 10 * 1024 * 1024
+  });
+}
+
+async function getDuration(filePath) {
+  try {
+    await ffmpeg(["-hide_banner", "-i", filePath], 30000);
+  } catch (error) {
+    const text = String(error.stderr || error.message || "");
+    const match = text.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+
+    if (match) {
+      return Number(match[1]) * 3600 +
+        Number(match[2]) * 60 +
+        Number(match[3]);
+    }
+  }
+
+  throw new Error("Video duration detect nahi hui.");
+}
+
+async function extractAudio(videoPath, outputPath) {
+  await ffmpeg([
+    "-hide_banner",
+    "-loglevel", "error",
+    "-i", videoPath,
+    "-vn",
+    "-ac", "1",
+    "-ar", "16000",
+    "-b:a", "64k",
+    "-y",
+    outputPath
+  ]);
+}
+
+async function extractFrames(videoPath) {
+  const duration = await getDuration(videoPath);
+  const times = [
+    0,
+    duration / 2,
+    Math.max(0, duration - 0.5)
+  ];
+
+  const dir = path.join(UPLOAD_DIR, "frames-" + crypto.randomUUID());
+  await fs.mkdir(dir, { recursive: true });
+
+  try {
+    const frames = [];
+
+    for (let i = 0; i < times.length; i++) {
+      const output = path.join(dir, `frame-${i}.jpg`);
+
+      await ffmpeg([
+        "-hide_banner",
+        "-loglevel", "error",
+        "-ss", String(times[i]),
+        "-i", videoPath,
+        "-frames:v", "1",
+        "-vf", "scale=768:-2",
+        "-q:v", "5",
+        "-y",
+        output
+      ]);
+
+      const buffer = await fs.readFile(output);
+
+      frames.push({
+        timestamp: Number(times[i].toFixed(2)),
+        base64: buffer.toString("base64")
+      });
+    }
+
+    return { duration, frames };
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+// ---------------- WHISPER ----------------
 
 async function transcribeAudio(filePath, language = "") {
   requireGroq();
 
-  const stats = await fs.stat(filePath);
+  const stat = await fs.stat(filePath);
 
-  if (stats.size > GROQ_AUDIO_MAX_BYTES) {
-    throw new Error(
-      `Audio/video file configured Groq Whisper limit (${GROQ_AUDIO_MAX_MB} MB) se bada hai. File ko compress ya chhote parts mein split karo.`
-    );
+  if (stat.size > MAX_AUDIO_MB * 1024 * 1024) {
+    throw new Error(`Whisper file limit ${MAX_AUDIO_MB} MB se bada hai.`);
   }
 
   const request = {
@@ -314,487 +279,168 @@ async function transcribeAudio(filePath, language = "") {
     request.language = language.toLowerCase();
   }
 
-  const result =
-    await groq.audio.transcriptions.create(request);
+  const result = await groq.audio.transcriptions.create(request);
 
   return {
     text: result.text || "",
     language: result.language || language || "detected",
-    duration: result.duration ?? null,
-    segments: Array.isArray(result.segments)
-      ? result.segments
-      : []
+    duration: result.duration || null,
+    segments: result.segments || []
   };
 }
 
-// ---------------- FFMPEG ----------------
-
-async function getVideoDurationSeconds(filePath) {
-  if (!ffmpegPath) {
-    throw new Error(
-      "FFmpeg binary unavailable. Check that ffmpeg-static installed correctly on Render."
-    );
+async function transcribeMedia(file, language = "") {
+  if (isAudio(file)) {
+    return transcribeAudio(file.path, language);
   }
+
+  if (!isVideo(file)) {
+    throw new Error("Transcription ke liye audio ya video file chahiye.");
+  }
+
+  const audioPath = path.join(UPLOAD_DIR, crypto.randomUUID() + ".mp3");
 
   try {
-    await execFileAsync(
-      ffmpegPath,
-      ["-hide_banner", "-i", filePath],
-      {
-        timeout: 30000,
-        maxBuffer: 5 * 1024 * 1024
-      }
-    );
-  } catch (error) {
-    const diagnostic = String(
-      error.stderr || error.message || ""
-    );
-
-    const match = diagnostic.match(
-      /Duration:\s*(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)/i
-    );
-
-    if (match) {
-      return (
-        Number(match[1]) * 3600 +
-        Number(match[2]) * 60 +
-        Number(match[3])
-      );
-    }
-
-    throw new Error(
-      "FFmpeg video duration read nahi kar paya. File valid video hai ya nahi check karo."
-    );
-  }
-
-  throw new Error("Video duration detect nahi hui.");
-}
-
-async function extractFrames(filePath) {
-  if (!ffmpegPath) {
-    throw new Error(
-      "FFmpeg binary unavailable. Check ffmpeg-static installation."
-    );
-  }
-
-  const duration =
-    await getVideoDurationSeconds(filePath);
-
-  const sampleTimes = [
-    0,
-    Math.max(0, duration / 2),
-    Math.max(
-      0,
-      duration - Math.min(0.5, duration / 10)
-    )
-  ];
-
-  const uniqueTimes = [
-    ...new Set(
-      sampleTimes.map((time) =>
-        Math.max(
-          0,
-          Math.min(time, Math.max(0, duration - 0.05))
-        ).toFixed(2)
-      )
-    )
-  ];
-
-  const frameDir = path.join(
-    UPLOAD_DIR,
-    `frames-${crypto.randomUUID()}`
-  );
-
-  await fs.mkdir(frameDir, { recursive: true });
-
-  try {
-    const frames = [];
-
-    for (
-      let index = 0;
-      index < uniqueTimes.length && index < 3;
-      index += 1
-    ) {
-      const framePath = path.join(
-        frameDir,
-        `frame-${index + 1}.jpg`
-      );
-
-      await execFileAsync(
-        ffmpegPath,
-        [
-          "-hide_banner",
-          "-loglevel",
-          "error",
-          "-ss",
-          uniqueTimes[index],
-          "-i",
-          filePath,
-          "-frames:v",
-          "1",
-          "-vf",
-          "scale=768:-2",
-          "-q:v",
-          "5",
-          "-y",
-          framePath
-        ],
-        {
-          timeout: 60000,
-          maxBuffer: 5 * 1024 * 1024
-        }
-      );
-
-      const imageBuffer =
-        await fs.readFile(framePath);
-
-      if (imageBuffer.length > 19 * 1024 * 1024) {
-        throw new Error(
-          "Extracted frame Groq Vision ki image-size limit ke kareeb/bahar hai."
-        );
-      }
-
-      frames.push({
-        timestampSeconds: Number(uniqueTimes[index]),
-        base64: imageBuffer.toString("base64")
-      });
-    }
-
-    if (!frames.length) {
-      throw new Error(
-        "Video se koi frame extract nahi hua."
-      );
-    }
-
-    return {
-      durationSeconds: duration,
-      frames
-    };
+    await extractAudio(file.path, audioPath);
+    return await transcribeAudio(audioPath, language);
   } finally {
-    await fs.rm(
-      frameDir,
-      {
-        recursive: true,
-        force: true
-      }
-    );
+    await fs.rm(audioPath, { force: true });
   }
 }
 
-// ---------------- VISION AI ----------------
+// ---------------- VISION ----------------
 
-async function analyzeVideoWithVision(filePath) {
+async function analyzeVideo(filePath) {
   requireGroq();
 
-  const extracted =
-    await extractFrames(filePath);
+  const extracted = await extractFrames(filePath);
 
   const content = [
     {
       type: "text",
-
-      text: `You are a professional video scene analyst.
-
-Analyze the supplied sampled frames only.
-
-Video duration: ${extracted.durationSeconds.toFixed(1)} seconds.
-
-Frame timestamps:
-${extracted.frames
-  .map((frame) => `${frame.timestampSeconds}s`)
-  .join(", ")}.
-
-Report:
-- Visible people and objects
-- Setting and background
-- On-screen text, only if readable
-- Camera framing
-- Lighting
-- Visual quality
-- Continuity observations
-- Likely strong moments
-- B-roll ideas
-- Practical editing opportunities
-
-Clearly separate observations from suggestions.
-Never invent unseen actions or dialogue.
-State that this is sample-frame analysis, not continuous full-video understanding.`
+      text: `Professional video scene analysis.
+Video duration: ${extracted.duration} seconds.
+Analyze only these sampled frames.
+Report visible objects, people, setting, lighting, framing,
+readable on-screen text, continuity observations, B-roll ideas,
+and practical editing opportunities.
+Do not invent unseen actions or dialogue.
+Mention that this is sample-frame analysis, not continuous video understanding.`
     },
-
     ...extracted.frames.map((frame) => ({
       type: "image_url",
-
       image_url: {
         url: `data:image/jpeg;base64,${frame.base64}`
       }
     }))
   ];
 
-  const completion =
-    await groq.chat.completions.create({
-      model: VISION_MODEL,
-
-      messages: [
-        {
-          role: "user",
-          content
-        }
-      ],
-
-      temperature: 0.2,
-      max_completion_tokens: 1800
-    });
+  const result = await groq.chat.completions.create({
+    model: VISION_MODEL,
+    messages: [{ role: "user", content }],
+    temperature: 0.2,
+    max_completion_tokens: 1800
+  });
 
   return {
     model: VISION_MODEL,
-    durationSeconds: extracted.durationSeconds,
-
-    framesAnalyzed:
-      extracted.frames.map(
-        (frame) => frame.timestampSeconds
-      ),
-
-    analysis:
-      completion.choices?.[0]?.message?.content?.trim() ||
-      "Vision model returned an empty response."
+    durationSeconds: extracted.duration,
+    framesAnalyzed: extracted.frames.map((f) => f.timestamp),
+    analysis: result.choices?.[0]?.message?.content || ""
   };
 }
 
-// ---------------- AI SCRIPT GENERATOR ----------------
+// ---------------- AI FEATURES ----------------
 
-async function generateVideoScript(input) {
-  const prompt = `
-Create a professional ${input.platform || "YouTube Shorts"} video script.
+async function createScript(input) {
+  return generateText({
+    system: "You are a professional YouTube Shorts script writer. Never invent statistics.",
+    prompt: `Create a professional ${input.platform || "YouTube Shorts"} script.
 
 Topic: ${input.topic}
 Duration: ${input.durationSeconds || 45} seconds
-Language: ${input.language || "Hindi / simple Roman Hinglish"}
-Tone: ${input.tone || "high-retention, clear and engaging"}
-Target audience: ${input.audience || "general audience"}
-Extra context: ${input.context || "none"}
+Language: ${input.language || "Roman Hinglish"}
+Tone: ${input.tone || "high-retention and factual"}
+Audience: ${input.audience || "general"}
+Context: ${input.context || "none"}
 
-Return:
-1. Three hook options
-2. One complete time-coded script
-3. Suggested visuals and B-roll per scene
-4. On-screen captions
-5. Sound/music mood
-6. CTA
-7. Title ideas
-8. Description and hashtags
-
-Do not invent factual statistics.
-Mark facts needing verification.
-`;
-
-  return generateText({
-    system:
-      "You are a senior YouTube Shorts writer and factual content producer. Optimize clarity and retention without clickbait deception.",
-
-    prompt,
+Return 3 hooks, time-coded script, scene visuals, captions,
+music mood, CTA, titles, description, hashtags.
+Mark facts needing verification.`,
     temperature: 0.65,
     maxTokens: 3500
   });
 }
 
-// ---------------- AI EDITING PLAN ----------------
-
 async function createEditingPlan(input) {
-  const prompt = `
-Build an actionable editing plan for this video.
+  return generateText({
+    system: "You are a professional short-form video editor. Give actionable editing steps.",
+    prompt: `Create an editing plan.
 
 Platform: ${input.platform || "YouTube Shorts"}
-Style: ${input.style || "professional, fast-paced, clean"}
-Duration: ${input.durationSeconds || "not specified"}
+Style: ${input.style || "professional fast-paced"}
+Duration: ${input.durationSeconds || "unknown"}
+Transcript: ${input.transcript || "none"}
+Vision analysis: ${input.visualAnalysis || "none"}
+Instructions: ${input.instructions || "none"}
 
-Transcript:
-${input.transcript || "not supplied"}
-
-Vision analysis:
-${input.visualAnalysis || "not supplied"}
-
-Creator instructions:
-${input.instructions || "none"}
-
-Return a table-like sequence with:
-- Time range
-- Cut/action
-- Visual layer
-- Captions
-- SFX/music cue
-- Transition
-- Reason
-
-Include:
-- Hook placement
-- Dead-air removal
-- Zoom/crop guidance
-- B-roll
-- Audio cleanup
-- Pacing
-- Subtitle safe zones
-- Export settings
-- Final quality checklist
-
-Never claim an edit was applied.
-This is a plan only.
-`;
-
-  return generateText({
-    system:
-      "You are a senior short-form video editor. Give precise, realistic steps that can be followed in Premiere Pro or CapCut.",
-
-    prompt,
-    temperature: 0.35,
+Return time ranges, cuts, visual layers, captions, sound cues,
+transitions and reasons. Include hook, dead-air removal, zoom,
+B-roll, audio cleanup, pacing, subtitle safe zones and export settings.
+This is a plan only; do not claim edits were applied.`,
     maxTokens: 4000
   });
 }
 
-// ---------------- MOTION GRAPHICS ----------------
-
 async function createMotionGraphics(input) {
-  const prompt = `
-Generate one self-contained HTML file for a motion-graphic overlay.
-
-Brief: ${input.brief || input.title || "A clean modern title card"}
-Format: ${input.aspectRatio || "9:16 vertical"}
-Brand/style: ${input.style || "premium dark background, light-gold accents, clean typography"}
-Text to show: ${input.text || input.title || ""}
-
-Requirements:
-- Return ONLY valid HTML
-- Embedded CSS and inline SVG only
-- Responsive layout
-- No external libraries
-- No external images or fonts
-- No network requests
-- No audio
-- Readable contrast
-- Subtle CSS keyframe animation
-- Keep text inside safe margins
-
-This output is a visual asset template, not an exported video.
-`;
-
   let html = await generateText({
-    system:
-      "You create safe, self-contained HTML/CSS/SVG motion graphic templates for video overlays. Never include remote scripts or external URLs.",
-
-    prompt,
-    temperature: 0.45,
+    system: "Generate safe self-contained HTML/CSS/SVG motion graphics. No remote scripts or URLs.",
+    prompt: `Return ONLY one HTML file for a video motion graphic.
+Brief: ${input.brief || input.title || "Modern title card"}
+Aspect ratio: ${input.aspectRatio || "9:16"}
+Style: ${input.style || "premium dark with light gold accents"}
+Text: ${input.text || input.title || ""}
+Embedded CSS and inline SVG only. No external libraries, images,
+fonts, network requests or audio. Include subtle CSS animation.
+Keep text inside safe margins.`,
     maxTokens: 3500
   });
 
-  html = html
-    .replace(/^```(?:html)?\s*/i, "")
-    .replace(/\s*```$/i, "")
-    .trim();
-
-  return html;
+  return html.replace(/^```html?\s*/i, "").replace(/\s*```$/i, "").trim();
 }
 
-// ---------------- THUMBNAIL BRIEF ----------------
-
 async function createThumbnailBrief(input) {
-  const prompt = `
-Create a YouTube thumbnail design brief.
-
-Video topic: ${input.topic}
-Main idea: ${input.mainIdea || "derive from topic"}
-Brand: ${input.brand || "creator brand"}
-Style: ${input.style || "high contrast, professional, simple"}
-
-Return three thumbnail concepts.
-
-Each concept must include:
-- Focal subject
-- Composition
-- Expression/pose if a person is supplied
-- 2-5 word text
-- Color direction
-- Background
-- Contrast
-- Mobile readability
-- Precise image-generation prompt
-
-Do not add irrelevant text.
-Do not claim a real person is present when none was supplied.
-`;
-
   return generateText({
-    system:
-      "You are a senior YouTube thumbnail art director focused on clear mobile-first design.",
+    system: "You are a professional mobile-first YouTube thumbnail art director.",
+    prompt: `Create 3 thumbnail concepts.
+Topic: ${input.topic}
+Main idea: ${input.mainIdea || "derive from topic"}
+Brand: ${input.brand || "creator"}
+Style: ${input.style || "high contrast, clean"}
 
-    prompt,
-    temperature: 0.6,
+Each concept: focal subject, composition, short text,
+colors, background, contrast, mobile readability,
+and precise image-generation prompt.
+Do not add irrelevant text.`,
     maxTokens: 2500
   });
 }
 
-// ---------------- ADOBE ASSISTANT ----------------
-
-async function adobeEditingAssistant(input) {
-  const prompt = `
-Prepare Adobe Premiere Pro editing instructions.
-
-Goal: ${input.goal || "Edit a professional short-form video"}
-
-Transcript:
-${input.transcript || "not supplied"}
-
-Editing plan:
-${input.editingPlan || "not supplied"}
-
-Footage notes:
-${input.footageNotes || "not supplied"}
-
-Version/platform notes:
-${input.version || "not supplied"}
-
-Return an ordered Premiere workflow with:
-- Sequence setup
-- Cutting
-- Captions
-- Audio
-- Color
-- B-roll
-- Keyboard shortcuts where reliable
-- Export preset guidance
-- Quality checks
-
-Clearly label features that depend on Premiere version or installed plugins.
-
-Do not say you opened Premiere, changed a timeline or exported a project.
-This server only provides instructions.
-`;
-
+async function adobeAssistant(input) {
   return generateText({
-    system:
-      "You are an Adobe Premiere Pro workflow assistant. Be exact, cautious about version differences, and distinguish instructions from actions actually performed.",
+    system: "You are an accurate Adobe Premiere Pro workflow assistant.",
+    prompt: `Give ordered Premiere Pro editing instructions.
+Goal: ${input.goal || "Professional short video"}
+Transcript: ${input.transcript || "none"}
+Editing plan: ${input.editingPlan || "none"}
+Footage notes: ${input.footageNotes || "none"}
+Version: ${input.version || "unspecified"}
 
-    prompt,
-    temperature: 0.3,
+Include sequence setup, cutting, captions, audio, color, B-roll,
+shortcuts, export and quality checks.
+Do not claim Premiere was opened, edited or exported.`,
     maxTokens: 3000
   });
-}
-
-// ---------------- FEEDBACK MEMORY ----------------
-
-function saveEditingFeedback(feedback, rating = "") {
-  const entry = {
-    id: crypto.randomUUID(),
-    feedback,
-    rating,
-    createdAt: new Date().toISOString()
-  };
-
-  editingMemory.push(entry);
-
-  while (editingMemory.length > MAX_FEEDBACK_ITEMS) {
-    editingMemory.shift();
-  }
-
-  return entry;
 }
 
 // ---------------- HTTP ROUTES ----------------
@@ -803,20 +449,12 @@ app.get("/", (_req, res) => {
   res.json({
     name: "Jasmeet AI Connect",
     status: "running",
-
     endpoints: [
-      "/health",
-      "POST /upload",
-      "GET /files",
-      "POST /api/transcribe",
-      "POST /api/analyze-video",
-      "POST /api/script",
-      "POST /api/editing-plan",
-      "POST /api/motion-graphics",
-      "POST /api/thumbnail-brief",
-      "POST /api/adobe-assistant",
-      "POST /api/feedback",
-      "/mcp"
+      "/health", "/upload", "/files",
+      "/api/transcribe", "/api/analyze-video",
+      "/api/script", "/api/editing-plan",
+      "/api/motion-graphics", "/api/thumbnail-brief",
+      "/api/adobe-assistant", "/api/feedback", "/mcp"
     ]
   });
 });
@@ -826,87 +464,261 @@ app.get("/health", (_req, res) => {
     status: "OK",
     server: "Jasmeet AI Connect",
     groqConfigured: Boolean(groq),
-    authConfigured: Boolean(MCP_AUTH_TOKEN),
+    authConfigured: Boolean(AUTH_TOKEN),
+    ffmpegConfigured: Boolean(ffmpegPath),
     mcp: true,
-    ffmpeg: Boolean(ffmpegPath),
     textModel: TEXT_MODEL,
     visionModel: VISION_MODEL,
     whisperModel: WHISPER_MODEL,
     uploadLimitMB: MAX_UPLOAD_MB,
-    whisperFileLimitMB: GROQ_AUDIO_MAX_MB,
-
-    note:
-      "Health check verifies configuration, not successful calls to each external service."
+    whisperLimitMB: MAX_AUDIO_MB,
+    note: "Health checks configuration, not actual API calls."
   });
 });
 
-// Upload video/audio/image
-app.post(
-  "/upload",
-  requireAuth,
-  upload.any(),
-  async (req, res) => {
-    const file = req.files?.[0];
-
-    if (!file) {
-      return res.status(400).json({
-        error:
-          "Multipart form mein file field se file upload karo."
-      });
-    }
-
-    const fileId = crypto.randomUUID();
-
-    const record = {
-      id: fileId,
-      path: file.path,
-      originalName: path.basename(
-        file.originalname || "upload"
-      ),
-      mimeType: file.mimetype || "application/octet-stream",
-      size: file.size,
-      createdAt: new Date().toISOString()
-    };
-
-    mediaFiles.set(fileId, record);
-
-    res.status(201).json({
-      success: true,
-      fileId,
-      fileName: record.originalName,
-      mimeType: record.mimeType,
-      sizeBytes: record.size,
-      message:
-        "Upload successful. Use this fileId with the AI tools."
-    });
+app.post("/upload", requireAuth, upload.single("file"), (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ error: "Multipart field name 'file' se file bhejo." });
   }
-);
 
-// List uploaded files
+  const record = {
+    id: crypto.randomUUID(),
+    path: req.file.path,
+    originalName: path.basename(req.file.originalname || "upload"),
+    mimeType: req.file.mimetype || "application/octet-stream",
+    size: req.file.size,
+    createdAt: new Date().toISOString()
+  };
+
+  mediaFiles.set(record.id, record);
+
+  res.status(201).json({
+    success: true,
+    fileId: record.id,
+    fileName: record.originalName,
+    mimeType: record.mimeType,
+    sizeBytes: record.size
+  });
+});
+
 app.get("/files", requireAuth, (_req, res) => {
   res.json({
-    files: [...mediaFiles.values()].map(
-      ({
-        id,
-        originalName,
-        mimeType,
-        size,
-        createdAt
-      }) => ({
-        id,
-        originalName,
-        mimeType,
-        size,
-        createdAt
-      })
-    )
+    files: [...mediaFiles.values()].map(({ id, originalName, mimeType, size, createdAt }) => ({
+      id, originalName, mimeType, size, createdAt
+    }))
   });
 });
 
-// Audio/video transcription
-app.post(
-  "/api/transcribe",
-  requireAuth,
-  async (req, res, next) => {
-    try {
-      const file = getMediaF
+app.post("/api/transcribe", requireAuth, async (req, res) => {
+  try {
+    const file = getFile(req.body.fileId);
+    res.json(await transcribeMedia(file, req.body.language || ""));
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+app.post("/api/analyze-video", requireAuth, async (req, res) => {
+  try {
+    const file = getFile(req.body.fileId);
+    if (!isVideo(file)) throw new Error("Video file required.");
+    res.json(await analyzeVideo(file.path));
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+app.post("/api/script", requireAuth, async (req, res) => {
+  try {
+    res.json({ result: await createScript(req.body) });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post("/api/editing-plan", requireAuth, async (req, res) => {
+  try {
+    res.json({ result: await createEditingPlan(req.body) });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post("/api/motion-graphics", requireAuth, async (req, res) => {
+  try {
+    res.json({ html: await createMotionGraphics(req.body) });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post("/api/thumbnail-brief", requireAuth, async (req, res) => {
+  try {
+    res.json({ result: await createThumbnailBrief(req.body) });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post("/api/adobe-assistant", requireAuth, async (req, res) => {
+  try {
+    res.json({ result: await adobeAssistant(req.body) });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post("/api/feedback", requireAuth, (req, res) => {
+  const feedback = String(req.body.feedback || "").trim();
+
+  if (!feedback) {
+    return res.status(400).json({ error: "feedback required" });
+  }
+
+  const entry = {
+    id: crypto.randomUUID(),
+    feedback: feedback.slice(0, 5000),
+    rating: String(req.body.rating || "").slice(0, 100),
+    createdAt: new Date().toISOString()
+  };
+
+  feedbackMemory.push(entry);
+
+  while (feedbackMemory.length > 100) feedbackMemory.shift();
+
+  res.json({
+    success: true,
+    entry,
+    message: "Feedback temporary in-memory storage mein save hua."
+  });
+});
+
+// ---------------- MCP SERVER ----------------
+
+function createMcpServer() {
+  const server = new McpServer({
+    name: "Jasmeet AI Connect",
+    version: "2.0.0"
+  });
+
+  server.registerTool(
+    "generate_video_script",
+    {
+      description: "Generate a professional YouTube video script.",
+      inputSchema: {
+        topic: z.string(),
+        platform: z.string().optional(),
+        durationSeconds: z.number().optional(),
+        language: z.string().optional(),
+        tone: z.string().optional(),
+        audience: z.string().optional(),
+        context: z.string().optional()
+      }
+    },
+    async (args) => ({
+      content: [{ type: "text", text: await createScript(args) }]
+    })
+  );
+
+  server.registerTool(
+    "create_editing_plan",
+    {
+      description: "Create an actionable short video editing plan.",
+      inputSchema: {
+        platform: z.string().optional(),
+        style: z.string().optional(),
+        durationSeconds: z.number().optional(),
+        transcript: z.string().optional(),
+        visualAnalysis: z.string().optional(),
+        instructions: z.string().optional()
+      }
+    },
+    async (args) => ({
+      content: [{ type: "text", text: await createEditingPlan(args) }]
+    })
+  );
+
+  server.registerTool(
+    "create_thumbnail_brief",
+    {
+      description: "Generate professional YouTube thumbnail concepts.",
+      inputSchema: {
+        topic: z.string(),
+        mainIdea: z.string().optional(),
+        brand: z.string().optional(),
+        style: z.string().optional()
+      }
+    },
+    async (args) => ({
+      content: [{ type: "text", text: await createThumbnailBrief(args) }]
+    })
+  );
+
+  server.registerTool(
+    "adobe_premiere_assistant",
+    {
+      description: "Provide Adobe Premiere Pro editing instructions.",
+      inputSchema: {
+        goal: z.string().optional(),
+        transcript: z.string().optional(),
+        editingPlan: z.string().optional(),
+        footageNotes: z.string().optional(),
+        version: z.string().optional()
+      }
+    },
+    async (args) => ({
+      content: [{ type: "text", text: await adobeAssistant(args) }]
+    })
+  );
+
+  server.registerTool(
+    "analyze_uploaded_video",
+    {
+      description: "Analyze sampled frames of a previously uploaded video.",
+      inputSchema: { fileId: z.string() }
+    },
+    async ({ fileId }) => {
+      const file = getFile(fileId);
+      if (!isVideo(file)) throw new Error("Video required.");
+      const result = await analyzeVideo(file.path);
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }]
+      };
+    }
+  );
+
+  server.registerTool(
+    "transcribe_uploaded_media",
+    {
+      description: "Transcribe audio or video uploaded to this server.",
+      inputSchema: {
+        fileId: z.string(),
+        language: z.string().optional()
+      }
+    },
+    async ({ fileId, language }) => {
+      const result = await transcribeMedia(getFile(fileId), language || "");
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }]
+      };
+    }
+  );
+
+  return server;
+}
+
+app.post("/mcp", requireAuth, async (req, res) => {
+  const server = createMcpServer();
+
+  const transport = new StreamableHTTPServerTransport({
+    sessionIdGenerator: undefined
+  });
+
+  try {
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  } catch (error) {
+    console.error("MCP error:", error);
+
+    if (!res.headersSent) {
+      res.status(500).json({ error: "MCP request failed.
