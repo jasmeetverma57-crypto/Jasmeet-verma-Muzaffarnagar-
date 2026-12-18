@@ -17,7 +17,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 // Configuration
-const MAX_FILE_SIZE = 200 * 1024 * 1024; // 200 MB
+const MAX_FILE_SIZE = 2 * 1024 * 1024 * 1024; // 2 GB
 const uploadDir = path.join(os.tmpdir(), "jasmeet-cloud");
 
 await fs.mkdir(uploadDir, { recursive: true });
@@ -158,7 +158,7 @@ app.get("/", (req, res) => {
     protocol: "MCP",
     status: "online",
     tools: 10,
-    uploadLimit: "200 MB",
+    uploadLimit: "2 GB",
     authentication: "Token"
   });
 });
@@ -575,7 +575,7 @@ app.use((error, req, res, next) => {
   if (error instanceof multer.MulterError) {
     if (error.code === "LIMIT_FILE_SIZE") {
       return res.status(413).json({
-        error: "Upload limit is 200 MB."
+        error: "Upload limit is 2 GB."
       });
     }
 
@@ -596,6 +596,6 @@ app.listen(PORT, "0.0.0.0", () => {
   console.log("Jasmeet AI Connect running on port " + PORT);
   console.log("MCP endpoint: /mcp");
   console.log("Upload endpoint: /upload");
-  console.log("Configured upload limit: 200 MB");
+  console.log("Configured upload limit: 2 GB");
   console.log("Authentication: token");
 });
