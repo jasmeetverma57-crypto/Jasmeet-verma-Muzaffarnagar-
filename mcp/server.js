@@ -583,10 +583,18 @@ mcp.tool(
     }
 
     const result = await groqText(`
-Create a video editing plan.
+Create a detailed video editing plan.
 Transcript: ${transcript}
 Style: ${style}
-Include cuts, B-roll, captions, transitions, SFX and pacing.
+Include:
+- Cuts and pacing
+- B-roll suggestions
+- Captions (Roman English/Hinglish only, never Devanagari)
+- Transitions and zooms
+- SFX and background music mood
+- Motion graphics: on-screen text (Roman Hinglish), animation style, exact timing, colors, and where each one appears in the video
+- Retention improvement tips
+Do not claim to edit the actual timeline. Return an actionable plan.
 `);
 
     return {
