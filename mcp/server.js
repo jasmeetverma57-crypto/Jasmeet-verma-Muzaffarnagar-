@@ -11,6 +11,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import Groq from "groq-sdk";
 import ffmpegPath from "ffmpeg-static";
 
@@ -31,21 +33,159 @@ const UPLOAD_DIR = path.join(os.tmpdir(), "jasmeet-ai-uploads");
 
 await fs.mkdir(UPLOAD_DIR, { recursive: true });
 
+const UPLOAD_PAGE = `<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jasmeet AI Connect</title>
+<style>
+body{font-family:Arial;background:#101522;color:#fff;padding:20px}
+main{max-width:600px;margin:auto}
+input,button{box-sizing:border-box;width:100%;padding:14px;margin:10px 0;border-radius:9px;border:0;font-size:16px}
+input{background:#fff;color:#111}
+button{background:#d8b45a;color:#111;font-weight:bold}
+#s{white-space:pre-wrap;overflow-wrap:anywhere}
+</style></head><body><main>
+<h2>Video upload</h2>
+<input id="t" type="password" placeholder="MCP_AUTH_TOKEN">
+<input id="f" type="file" accept="video/*">
+<button id="b">Upload</button>
+<p id="s"></p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+$("b").onclick = async () => {
+  const file = $("f").files[0];
+  if (!file) { $("s").textContent = "Video select karo"; return; }
+  const form = new FormData();
+  form.append("file", file);
+  $("b").disabled = true;
+  $("s").textContent = "Upload ho rahi hai...";
+  try {
+    const r = await fetch("/upload", { method: "POST", headers: { Authorization: "Bearer " + $("t").value.trim() }, body: form });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error);
+    $("s").textContent = "Ho gaya!\\nClaude ko bolo: meri video dekho aur suno\\nFile ID: " + d.fileId;
+  } catch (e) { $("s").textContent = "Error: " + e.message; }
+  $("b").disabled = false;
+};
+</script></body></html>`;
+
+// ---- Video: frames (see) and speech to text (hear) ----
+const run = promisify(execFile);
+const ff = args => run(ffmpegPath, ["-hide_banner", "-nostdin", ...args], {
+  timeout: 180000,
+  maxBuffer: 10 * 1024 * 1024
+});
+
+function uploadedPath(fileId) {
+  const name = path.basename(String(fileId));
+  if (name !== fileId) throw new Error("Invalid file ID.");
+  return path.join(UPLOAD_DIR, name);
+}
+
+async function probe(filePath) {
+  let out = "";
+  try {
+    out = (await ff(["-i", filePath])).stderr;
+  } catch (e) {
+    out = e.stderr || "";
+  }
+  const m = out.match(/Duration: (\d+):(\d+):(\d+(?:\.\d+)?)/);
+  return {
+    duration: m ? +m[1] * 3600 + +m[2] * 60 + +m[3] : 0,
+    hasVideo: /Stream #.*Video:/.test(out),
+    hasAudio: /Stream #.*Audio:/.test(out)
+  };
+}
+
+async function extractFrames(filePath, count, start, end) {
+  const info = await probe(filePath);
+  if (!info.hasVideo || !info.duration) throw new Error("No readable video found in this file.");
+  const from = Math.min(start ?? 0, info.duration);
+  const to = Math.min(end ?? info.duration, info.duration);
+  if (to <= from) throw new Error("endSeconds must be greater than startSeconds.");
+
+  const content = [];
+  for (let i = 0; i < count; i++) {
+    const t = from + ((i + 0.5) * (to - from)) / count;
+    const jpg = path.join(UPLOAD_DIR, crypto.randomUUID() + ".jpg");
+    try {
+      await ff(["-ss", t.toFixed(2), "-i", filePath, "-frames:v", "1",
+        "-vf", "scale=480:480:force_original_aspect_ratio=decrease", "-q:v", "6", "-y", jpg]);
+      const data = (await fs.readFile(jpg)).toString("base64");
+      content.push({ type: "text", text: "Frame at " + t.toFixed(1) + "s" });
+      content.push({ type: "image", data, mimeType: "image/jpeg" });
+    } catch (e) {
+      content.push({ type: "text", text: "Frame at " + t.toFixed(1) + "s could not be read." });
+    } finally {
+      await fs.rm(jpg, { force: true });
+    }
+  }
+  return content;
+}
+
+async function transcribeFile(filePath) {
+  if (!GROQ_API_KEY) throw new Error("GROQ_API_KEY is not set in Render.");
+  const info = await probe(filePath);
+  if (!info.hasAudio) return "This video has no audio track.";
+
+  const mp3 = path.join(UPLOAD_DIR, crypto.randomUUID() + ".mp3");
+  try {
+    await ff(["-i", filePath, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", "-y", mp3]);
+    const audio = await fs.readFile(mp3);
+    if (audio.length > 24 * 1024 * 1024) throw new Error("Audio is too long for Groq's free tier. Use a shorter video.");
+
+    const form = new FormData();
+    form.append("file", new Blob([audio], { type: "audio/mpeg" }), "audio.mp3");
+    form.append("model", "whisper-large-v3-turbo");
+    form.append("response_format", "verbose_json");
+
+    const r = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + GROQ_API_KEY },
+      body: form,
+      signal: AbortSignal.timeout(180000)
+    });
+    if (!r.ok) throw new Error("Groq error " + r.status + ": " + (await r.text()).slice(0, 400));
+
+    const data = await r.json();
+    const lines = (data.segments || []).map(
+      x => "[" + x.start.toFixed(1) + "s - " + x.end.toFixed(1) + "s] " + x.text.trim()
+    );
+    return lines.length ? lines.join("\n") : (data.text || "No speech detected.");
+  } finally {
+    await fs.rm(mp3, { force: true });
+  }
+}
+
 const groq = GROQ_API_KEY ? new Groq({ apiKey: GROQ_API_KEY }) : null;
 
 function authenticate(req, res, next) {
-  if (!API_TOKEN) return next();
+  if (!API_TOKEN) {
+    return res.status(503).json({ error: "MCP_AUTH_TOKEN is not set in Render." });
+  }
 
-  const token = req.headers.authorization?.replace(/^Bearer\s+/i, "");
+  let token = req.headers.authorization?.replace(/^Bearer\s+/i, "") || "";
+  if (!token && typeof req.query.key === "string") {
+    token = req.query.key.replace(/ /g, "+");
+  }
 
-  if (token !== API_TOKEN) {
+  const a = Buffer.from(API_TOKEN);
+  const b = Buffer.from(token);
+
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
     return res.status(401).json({ error: "Unauthorized" });
   }
 
   next();
 }
 
+// Simple upload page (no secrets inside; the token is typed by the user).
+app.get("/upload", (req, res) => {
+  res.type("html").send(UPLOAD_PAGE);
+});
+
 app.use("/api", authenticate);
+
 app.use("/upload", authenticate);
 app.use("/files", authenticate);
 
@@ -391,9 +531,10 @@ Give a preliminary analysis workflow and explain that frame-based analysis requi
   }
 });
 
+function createMcpServer() {
 const mcp = new McpServer({
   name: "Jasmeet AI Connect",
-  version: "1.0.0"
+  version: "2.0.0"
 });
 
 mcp.tool(
@@ -481,14 +622,86 @@ Include composition, background, subject, lighting, colors and image prompt.
   }
 );
 
-app.post("/mcp", async (req, res) => {
+const fail = text => ({ content: [{ type: "text", text }], isError: true });
+
+mcp.tool(
+  "list_videos",
+  "List the files the user has uploaded, with their fileIds.",
+  {},
+  async () => {
+    const names = await fs.readdir(UPLOAD_DIR);
+    const out = [];
+    for (const name of names) {
+      if (/\.(jpg|mp3|json)$/i.test(name)) continue;
+      const st = await fs.stat(path.join(UPLOAD_DIR, name));
+      out.push({ fileId: name, sizeBytes: st.size, uploadedAt: st.mtime.toISOString() });
+    }
+    return { content: [{ type: "text", text: JSON.stringify(out) }] };
+  }
+);
+
+mcp.tool(
+  "see_video",
+  "Look at an uploaded video: returns still frames as images, spread evenly over the given time range.",
+  {
+    fileId: z.string(),
+    frames: z.number().int().min(1).max(12).default(8),
+    startSeconds: z.number().min(0).optional(),
+    endSeconds: z.number().min(0).optional()
+  },
+  async ({ fileId, frames, startSeconds, endSeconds }) => {
+    try {
+      const file = uploadedPath(fileId);
+      await fs.access(file);
+      return { content: await extractFrames(file, frames, startSeconds, endSeconds) };
+    } catch (e) {
+      return fail("Could not read frames: " + e.message);
+    }
+  }
+);
+
+mcp.tool(
+  "hear_video",
+  "Listen to an uploaded video: returns a timestamped speech-to-text transcript of its audio.",
+  { fileId: z.string() },
+  async ({ fileId }) => {
+    try {
+      const file = uploadedPath(fileId);
+      await fs.access(file);
+      return { content: [{ type: "text", text: await transcribeFile(file) }] };
+    } catch (e) {
+      return fail("Could not transcribe: " + e.message);
+    }
+  }
+);
+
+return mcp;
+}
+
+app.post("/mcp", authenticate, async (req, res) => {
+  const server = createMcpServer();
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined
   });
 
-  await mcp.connect(transport);
+  res.on("close", () => {
+    transport.close();
+    server.close();
+  });
 
-  await transport.handleRequest(req, res, req.body);
+  try {
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  } catch (error) {
+    console.error("MCP error:", error);
+    if (!res.headersSent) {
+      res.status(500).json({ error: "MCP request failed" });
+    }
+  }
+});
+
+app.get("/mcp", (req, res) => {
+  res.status(405).set("Allow", "POST").send("MCP requires POST requests.");
 });
 
 app.use((error, req, res, next) => {
