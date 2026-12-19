@@ -233,6 +233,14 @@ async function groqText(prompt) {
   return response.choices?.[0]?.message?.content || "";
 }
 
+// ---- Google Search Console Verification ----
+app.get("/googled68eed7c752c5aad.html", (req, res) => {
+  res
+    .status(200)
+    .type("text/html")
+    .send("google-site-verification: googled68eed7c752c5aad.html");
+});
+
 app.get("/", (req, res) => {
   res.json({
     status: "OK",
@@ -262,7 +270,7 @@ app.get("/health", (req, res) => {
     mcp: true,
     ffmpeg: Boolean(ffmpegPath),
     textModel: process.env.GROQ_TEXT_MODEL || "openai/gpt-oss-120b",
-    visionModel: process.env.GROQ_VISION_MODEL || "meta-llama/llama-4-scout-17b-16e-instruct",
+    visionModel: process.env.GROQ_VISION_MODEL || "meta-llama/llama-4-scout-17b-16-instruct",
     whisperModel: "whisper-large-v3"
   });
 });
