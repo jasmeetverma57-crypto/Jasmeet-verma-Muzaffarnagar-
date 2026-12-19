@@ -1,12 +1,3 @@
-// ---- Google Search Console Verification ----
-app.get("/googled68eed7c752c5aad.html", (req, res) => {
-  res
-    .status(200)
-    .type("text/plain")
-    .send("google-site-verification: googled68eed7c752c5aad.html");
-});
-
-app.get("/", (req, res) => {
 /**
  * Jasmeet AI Connect
  * Express + Groq + Whisper + Vision + FFmpeg + MCP
