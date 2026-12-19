@@ -1,3 +1,4 @@
+
 /**
  * Jasmeet AI Connect
  * Express + Groq + Whisper + Vision + FFmpeg + MCP
@@ -241,24 +242,18 @@ app.get("/googled68eed7c752c5aad.html", (req, res) => {
     .send("google-site-verification: googled68eed7c752c5aad.html");
 });
 
+// ---- Google Search Console Homepage Verification ----
 app.get("/", (req, res) => {
-  res.json({
-    status: "OK",
-    server: "Jasmeet AI Connect",
-    message: "AI server is running",
-    endpoints: [
-      "/health",
-      "/api/script",
-      "/api/editing-plan",
-      "/api/motion-graphics",
-      "/api/thumbnail-brief",
-      "/api/adobe-assistant",
-      "/api/transcribe",
-      "/api/analyze-video",
-      "/api/feedback",
-      "/mcp"
-    ]
-  });
+  res.send(`<!DOCTYPE html>
+<html>
+<head>
+<meta name="google-site-verification" content="GiHiM6dEaQ9Esovu3Ogser3BtlKpGlBc_yLzTvFUFVw" />
+<title>Jasmeet AI Connect</title>
+</head>
+<body>
+<h1>Jasmeet AI Connect</h1>
+</body>
+</html>`);
 });
 
 app.get("/health", (req, res) => {
