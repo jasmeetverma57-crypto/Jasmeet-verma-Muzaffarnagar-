@@ -71,8 +71,8 @@ $("b").onclick = async () => {
 
 // ---- Video: frames (see) and speech to text (hear) ----
 const run = promisify(execFile);
-const ff = args => run(ffmpegPath, ["-hide_banner", "-nostdin", ...args], {
-  timeout: 180000,
+const ff = (args, timeout = 180000) => run(ffmpegPath, ["-hide_banner", "-nostdin", ...args], {
+  timeout,
   maxBuffer: 10 * 1024 * 1024
 });
 
@@ -123,17 +123,16 @@ async function extractFrames(filePath, count, start, end) {
   return content;
 }
 
-async function transcribeFile(filePath) {
-  if (!GROQ_API_KEY) throw new Error("GROQ_API_KEY is not set in Render.");
-  const info = await probe(filePath);
-  if (!info.hasAudio) return "This video has no audio track.";
+// Long videos are split into 10-minute audio parts, so Groq's file-size limit and
+// timeouts are not a problem. Each part is sent separately and timestamps are joined.
+const CHUNK_SECONDS = 600;
+const MAX_CHUNKS = 12; // 12 x 10 min = 2 hours max
 
-  const mp3 = path.join(UPLOAD_DIR, crypto.randomUUID() + ".mp3");
-  try {
-    await ff(["-i", filePath, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", "-y", mp3]);
-    const audio = await fs.readFile(mp3);
-    if (audio.length > 24 * 1024 * 1024) throw new Error("Audio is too long for Groq's free tier. Use a shorter video.");
+async function groqTranscribePart(mp3Path) {
+  const audio = await fs.readFile(mp3Path);
+  if (audio.length > 24 * 1024 * 1024) throw new Error("Audio part is too large for Groq.");
 
+  for (let attempt = 1; attempt <= 2; attempt++) {
     const form = new FormData();
     form.append("file", new Blob([audio], { type: "audio/mpeg" }), "audio.mp3");
     form.append("model", "whisper-large-v3-turbo");
@@ -145,15 +144,45 @@ async function transcribeFile(filePath) {
       body: form,
       signal: AbortSignal.timeout(180000)
     });
-    if (!r.ok) throw new Error("Groq error " + r.status + ": " + (await r.text()).slice(0, 400));
 
-    const data = await r.json();
-    const lines = (data.segments || []).map(
-      x => "[" + x.start.toFixed(1) + "s - " + x.end.toFixed(1) + "s] " + x.text.trim()
-    );
-    return lines.length ? lines.join("\n") : (data.text || "No speech detected.");
+    if (r.status === 429 && attempt === 1) {
+      await new Promise(resolve => setTimeout(resolve, 20000));
+      continue;
+    }
+    if (!r.ok) throw new Error("Groq error " + r.status + ": " + (await r.text()).slice(0, 400));
+    return r.json();
+  }
+}
+
+async function transcribeFile(filePath) {
+  if (!GROQ_API_KEY) throw new Error("GROQ_API_KEY is not set in Render.");
+  const info = await probe(filePath);
+  if (!info.hasAudio) return "This video has no audio track.";
+
+  const id = crypto.randomUUID();
+  const pattern = path.join(UPLOAD_DIR, id + "-part-%03d.mp3");
+  try {
+    await ff(["-i", filePath, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k",
+      "-f", "segment", "-segment_time", String(CHUNK_SECONDS), "-reset_timestamps", "1", "-y", pattern], 600000);
+
+    const parts = (await fs.readdir(UPLOAD_DIR)).filter(n => n.startsWith(id + "-part-")).sort();
+    if (!parts.length) return "No audio could be extracted.";
+    if (parts.length > MAX_CHUNKS) throw new Error("Video is longer than 2 hours. Use a shorter video.");
+
+    const lines = [];
+    let plain = "";
+    for (let i = 0; i < parts.length; i++) {
+      const offset = i * CHUNK_SECONDS;
+      const data = await groqTranscribePart(path.join(UPLOAD_DIR, parts[i]));
+      for (const x of data.segments || []) {
+        lines.push("[" + (x.start + offset).toFixed(1) + "s - " + (x.end + offset).toFixed(1) + "s] " + x.text.trim());
+      }
+      plain += (data.text || "") + " ";
+    }
+    return lines.length ? lines.join("\n") : (plain.trim() || "No speech detected.");
   } finally {
-    await fs.rm(mp3, { force: true });
+    const left = (await fs.readdir(UPLOAD_DIR)).filter(n => n.startsWith(id + "-part-"));
+    for (const n of left) await fs.rm(path.join(UPLOAD_DIR, n), { force: true });
   }
 }
 
@@ -227,7 +256,8 @@ async function groqText(prompt) {
         content: prompt
       }
     ],
-    temperature: 0.7
+    temperature: 0.7,
+    max_completion_tokens: Number(process.env.GROQ_MAX_TOKENS || 8000)
   });
 
   return response.choices?.[0]?.message?.content || "";
@@ -305,7 +335,9 @@ app.get("/health", (req, res) => {
 
 app.get("/api/editing-apps", (req, res) => {
   res.json({ status: "OK", count: EDITING_APPS.length, apps: searchApps(req.query.q) });
-});app.post("/api/script", async (req, res) => {
+});
+
+app.post("/api/script", async (req, res) => {
   try {
     if (!requireGroq(res)) return;
 
@@ -465,7 +497,6 @@ Do not claim that you directly control the Adobe timeline.
 app.post("/api/feedback", async (req, res) => {
   try {
     const { feedback = "" } = req.body || {};
-
     const file = path.join(UPLOAD_DIR, "feedback.json");
 
     let oldData = [];
@@ -571,7 +602,9 @@ Give a preliminary analysis workflow and explain that frame-based analysis requi
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
-});function createMcpServer() {
+});
+
+function createMcpServer() {
 const mcp = new McpServer({
   name: "Jasmeet AI Connect",
   version: "2.0.0"
