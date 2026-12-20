@@ -572,4 +572,220 @@ Give a preliminary analysis workflow and explain that frame-based analysis requi
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
+});function createMcpServer() {
+const mcp = new McpServer({
+  name: "Jasmeet AI Connect",
+  version: "2.0.0"
+});
+
+mcp.tool(
+  "generate_video_script",
+  "Generate a video script with AI",
+  {
+    topic: z.string(),
+    platform: z.string().optional(),
+    durationSeconds: z.number().optional(),
+    language: z.string().optional()
+  },
+  async ({ topic, platform = "YouTube Shorts", durationSeconds = 45, language = "Roman Hinglish" }) => {
+    if (!groq) {
+      return {
+        content: [{ type: "text", text: "GROQ_API_KEY missing" }]
+      };
+    }
+
+    const result = await groqText(`
+Create a video script.
+Topic: ${topic}
+Platform: ${platform}
+Duration: ${durationSeconds}
+Language: ${language}
+Include hook, script, visuals, SFX and CTA.
+`);
+
+    return {
+      content: [{ type: "text", text: result }]
+    };
+  }
+);
+
+mcp.tool(
+  "create_editing_plan",
+  "Generate a professional video editing plan",
+  {
+    transcript: z.string(),
+    style: z.string().optional()
+  },
+  async ({ transcript, style = "viral short video" }) => {
+    if (!groq) {
+      return {
+        content: [{ type: "text", text: "GROQ_API_KEY missing" }]
+      };
+    }
+
+    const result = await groqText(`
+Create a detailed video editing plan.
+Transcript: ${transcript}
+Style: ${style}
+Include:
+- Cuts and pacing
+- B-roll suggestions
+- Captions (Roman English/Hinglish only, never Devanagari)
+- Transitions and zooms
+- SFX and background music mood
+- Motion graphics: on-screen text (Roman Hinglish), animation style, exact timing, colors, and where each one appears in the video
+- Retention improvement tips
+- Recommended apps: for each step, suggest the best app ONLY from the list below (name + short reason)
+
+Available apps:
+${APPS_GUIDE}
+
+Do not claim to edit the actual timeline or control any app. Return an actionable plan.
+`);
+
+    return {
+      content: [{ type: "text", text: result }]
+    };
+  }
+);
+
+mcp.tool(
+  "create_thumbnail_brief",
+  "Create a thumbnail design brief",
+  {
+    topic: z.string(),
+    platform: z.string().optional()
+  },
+  async ({ topic, platform = "YouTube" }) => {
+    if (!groq) {
+      return {
+        content: [{ type: "text", text: "GROQ_API_KEY missing" }]
+      };
+    }
+
+    const result = await groqText(`
+Create a thumbnail brief.
+Topic: ${topic}
+Platform: ${platform}
+Include composition, background, subject, lighting, colors and image prompt.
+`);
+
+    return {
+      content: [{ type: "text", text: result }]
+    };
+  }
+);
+
+const fail = text => ({ content: [{ type: "text", text }], isError: true });
+
+mcp.tool(
+  "list_editing_apps",
+  "List the 21 video/photo editing apps this server knows (name + best use). Optional search word. Suggestion list only; apps are not controlled by this server.",
+  { query: z.string().optional() },
+  async ({ query }) => {
+    const apps = searchApps(query);
+    const text = apps.length
+      ? apps.map(a => a.id + ". " + a.name + " - " + a.bestFor).join("\n")
+      : "No app matched that search.";
+    return { content: [{ type: "text", text }] };
+  }
+);
+
+mcp.tool(
+  "list_videos",
+  "List the files the user has uploaded, with their fileIds.",
+  {},
+  async () => {
+    const names = await fs.readdir(UPLOAD_DIR);
+    const out = [];
+    for (const name of names) {
+      if (/\.(jpg|mp3|json)$/i.test(name)) continue;
+      const st = await fs.stat(path.join(UPLOAD_DIR, name));
+      out.push({ fileId: name, sizeBytes: st.size, uploadedAt: st.mtime.toISOString() });
+    }
+    return { content: [{ type: "text", text: JSON.stringify(out) }] };
+  }
+);
+
+mcp.tool(
+  "see_video",
+  "Look at an uploaded video: returns still frames as images, spread evenly over the given time range.",
+  {
+    fileId: z.string(),
+    frames: z.number().int().min(1).max(12).default(8),
+    startSeconds: z.number().min(0).optional(),
+    endSeconds: z.number().min(0).optional()
+  },
+  async ({ fileId, frames, startSeconds, endSeconds }) => {
+    try {
+      const file = uploadedPath(fileId);
+      await fs.access(file);
+      return { content: await extractFrames(file, frames, startSeconds, endSeconds) };
+    } catch (e) {
+      return fail("Could not read frames: " + e.message);
+    }
+  }
+);
+
+mcp.tool(
+  "hear_video",
+  "Listen to an uploaded video: returns a timestamped speech-to-text transcript of its audio.",
+  { fileId: z.string() },
+  async ({ fileId }) => {
+    try {
+      const file = uploadedPath(fileId);
+      await fs.access(file);
+      return { content: [{ type: "text", text: await transcribeFile(file) }] };
+    } catch (e) {
+      return fail("Could not transcribe: " + e.message);
+    }
+  }
+);
+
+return mcp;
+}
+
+app.post("/mcp", authenticate, async (req, res) => {
+  const server = createMcpServer();
+  const transport = new StreamableHTTPServerTransport({
+    sessionIdGenerator: undefined
+  });
+
+  res.on("close", () => {
+    transport.close();
+    server.close();
+  });
+
+  try {
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  } catch (error) {
+    console.error("MCP error:", error);
+    if (!res.headersSent) {
+      res.status(500).json({ error: "MCP request failed" });
+    }
+  }
+});
+
+app.get("/mcp", (req, res) => {
+  res.status(405).set("Allow", "POST").send("MCP requires POST requests.");
+});
+
+app.use((error, req, res, next) => {
+  console.error(error);
+
+  if (error instanceof multer.MulterError) {
+    return res.status(413).json({
+      error: "Upload too large or upload limit exceeded",
+      details: error.message
+    });
+  }
+
+  res.status(500).json({
+    error: error.message || "Internal server error"
+  });
+});
+
+app.listen(PORT, () => {
+  console.log(`Jasmeet AI Connect running on port ${PORT}`);
 });
