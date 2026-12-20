@@ -1,4 +1,3 @@
-
 /**
  * Jasmeet AI Connect
  * Express + Groq + Whisper + Vision + FFmpeg + MCP
@@ -234,6 +233,40 @@ async function groqText(prompt) {
   return response.choices?.[0]?.message?.content || "";
 }
 
+
+// ---- Editing apps catalog (suggestion list only; server does NOT control these apps) ----
+const EDITING_APPS = [
+  { id: 1,  name: "Alight Motion", bestFor: "motion graphics, keyframe animation" },
+  { id: 2,  name: "Node Video", bestFor: "advanced mobile editing, color grading" },
+  { id: 3,  name: "VN Video Editor", bestFor: "free, no-watermark, quick editing" },
+  { id: 4,  name: "KineMaster", bestFor: "layers, chroma key, mobile editing" },
+  { id: 5,  name: "Adobe Premiere (mobile)", bestFor: "pro workflow on phone" },
+  { id: 6,  name: "Edits by Instagram", bestFor: "Reels editing" },
+  { id: 7,  name: "InShot", bestFor: "quick cuts, Shorts, music" },
+  { id: 8,  name: "YouTube Create", bestFor: "free YouTube/Shorts editing" },
+  { id: 9,  name: "Adobe Firefly", bestFor: "AI images/video generation" },
+  { id: 10, name: "PowerDirector", bestFor: "effects, templates" },
+  { id: 11, name: "Filmora", bestFor: "easy effects and templates" },
+  { id: 12, name: "Renderforest", bestFor: "intros, promo and explainer videos" },
+  { id: 13, name: "Viggle", bestFor: "AI character animation" },
+  { id: 14, name: "FlipaClip", bestFor: "2D frame-by-frame animation" },
+  { id: 15, name: "Prisma3D", bestFor: "3D modeling and animation" },
+  { id: 16, name: "TweenCraft", bestFor: "keyframe/tween animation" },
+  { id: 17, name: "Picsart", bestFor: "photo/video editing, stickers" },
+  { id: 18, name: "Canva", bestFor: "templates, thumbnails, simple videos" },
+  { id: 19, name: "remove.bg", bestFor: "image background removal" },
+  { id: 20, name: "Background Eraser Video Editor", bestFor: "video background removal" },
+  { id: 21, name: "HyperFrames", bestFor: "HTML-based motion graphics videos" }
+];
+
+const APPS_GUIDE = EDITING_APPS.map(a => a.id + ". " + a.name + " - " + a.bestFor).join("\n");
+
+function searchApps(q) {
+  const t = String(q || "").trim().toLowerCase();
+  if (!t) return EDITING_APPS;
+  return EDITING_APPS.filter(a => (a.name + " " + a.bestFor).toLowerCase().includes(t));
+}
+
 // ---- Google Search Console Verification ----
 app.get("/googled68eed7c752c5aad.html", (req, res) => {
   res
@@ -268,6 +301,10 @@ app.get("/health", (req, res) => {
     visionModel: process.env.GROQ_VISION_MODEL || "meta-llama/llama-4-scout-17b-16-instruct",
     whisperModel: "whisper-large-v3"
   });
+});
+
+app.get("/api/editing-apps", (req, res) => {
+  res.json({ status: "OK", count: EDITING_APPS.length, apps: searchApps(req.query.q) });
 });
 
 app.post("/api/script", async (req, res) => {
@@ -333,8 +370,12 @@ Include:
 - Motion graphics
 - Retention improvement
 - Final export recommendations
+- Recommended apps: for each step, suggest the best app ONLY from the list below (name + why)
 
-Do not claim to edit the actual timeline. Return an actionable editing plan.
+Available apps:
+${APPS_GUIDE}
+
+Do not claim to edit the actual timeline or control any app. Return an actionable editing plan.
 `);
 
     res.json({ status: "OK", editingPlan: result });
@@ -597,7 +638,12 @@ Include:
 - SFX and background music mood
 - Motion graphics: on-screen text (Roman Hinglish), animation style, exact timing, colors, and where each one appears in the video
 - Retention improvement tips
-Do not claim to edit the actual timeline. Return an actionable plan.
+- Recommended apps: for each step, suggest the best app ONLY from the list below (name + short reason)
+
+Available apps:
+${APPS_GUIDE}
+
+Do not claim to edit the actual timeline or control any app. Return an actionable plan.
 `);
 
     return {
@@ -636,100 +682,21 @@ Include composition, background, subject, lighting, colors and image prompt.
 const fail = text => ({ content: [{ type: "text", text }], isError: true });
 
 mcp.tool(
+  "list_editing_apps",
+  "List the 21 video/photo editing apps this server knows (name + best use). Optional search word. Suggestion list only; apps are not controlled by this server.",
+  { query: z.string().optional() },
+  async ({ query }) => {
+    const apps = searchApps(query);
+    const text = apps.length
+      ? apps.map(a => a.id + ". " + a.name + " - " + a.bestFor).join("\n")
+      : "No app matched that search.";
+    return { content: [{ type: "text", text }] };
+  }
+);
+
+mcp.tool(
   "list_videos",
   "List the files the user has uploaded, with their fileIds.",
   {},
   async () => {
-    const names = await fs.readdir(UPLOAD_DIR);
-    const out = [];
-    for (const name of names) {
-      if (/\.(jpg|mp3|json)$/i.test(name)) continue;
-      const st = await fs.stat(path.join(UPLOAD_DIR, name));
-      out.push({ fileId: name, sizeBytes: st.size, uploadedAt: st.mtime.toISOString() });
-    }
-    return { content: [{ type: "text", text: JSON.stringify(out) }] };
-  }
-);
-
-mcp.tool(
-  "see_video",
-  "Look at an uploaded video: returns still frames as images, spread evenly over the given time range.",
-  {
-    fileId: z.string(),
-    frames: z.number().int().min(1).max(12).default(8),
-    startSeconds: z.number().min(0).optional(),
-    endSeconds: z.number().min(0).optional()
-  },
-  async ({ fileId, frames, startSeconds, endSeconds }) => {
-    try {
-      const file = uploadedPath(fileId);
-      await fs.access(file);
-      return { content: await extractFrames(file, frames, startSeconds, endSeconds) };
-    } catch (e) {
-      return fail("Could not read frames: " + e.message);
-    }
-  }
-);
-
-mcp.tool(
-  "hear_video",
-  "Listen to an uploaded video: returns a timestamped speech-to-text transcript of its audio.",
-  { fileId: z.string() },
-  async ({ fileId }) => {
-    try {
-      const file = uploadedPath(fileId);
-      await fs.access(file);
-      return { content: [{ type: "text", text: await transcribeFile(file) }] };
-    } catch (e) {
-      return fail("Could not transcribe: " + e.message);
-    }
-  }
-);
-
-return mcp;
-}
-
-app.post("/mcp", authenticate, async (req, res) => {
-  const server = createMcpServer();
-  const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: undefined
-  });
-
-  res.on("close", () => {
-    transport.close();
-    server.close();
-  });
-
-  try {
-    await server.connect(transport);
-    await transport.handleRequest(req, res, req.body);
-  } catch (error) {
-    console.error("MCP error:", error);
-    if (!res.headersSent) {
-      res.status(500).json({ error: "MCP request failed" });
-    }
-  }
-});
-
-app.get("/mcp", (req, res) => {
-  res.status(405).set("Allow", "POST").send("MCP requires POST requests.");
-});
-
-app.use((error, req, res, next) => {
-  console.error(error);
-
-  if (error instanceof multer.MulterError) {
-    return res.status(413).json({
-      error: "Upload too large or upload limit exceeded",
-      details: error.message
-    });
-  }
-
-  res.status(500).json({
-    error: error.message || "Internal server error"
-  });
-});
-
-app.listen(PORT, () => {
-  console.log(`Jasmeet AI Connect running on port ${PORT}`);
-});
+    co
