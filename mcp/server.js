@@ -1,13 +1,19 @@
 /**
- * Jasmeet AI Connect
- * Express + Groq + Whisper + Vision + FFmpeg + MCP
- * Node.js 20+
+ * Jasmeet AI Connect  v3.0
+ * Express + Groq (text + Whisper) + FFmpeg + MCP (Streamable HTTP)
+ * Node.js 20+ (ES modules)
+ *
+ * - Looks at the uploaded video itself and decides 9:16 (vertical) or 16:9 (horizontal).
+ *   It never needs to ask the user for the aspect ratio.
+ * - Long audio is transcribed in chunks, long transcripts are compressed before planning.
+ * - Every tool returns a clear message on failure instead of crashing the server.
  */
 
 import express from "express";
 import cors from "cors";
 import multer from "multer";
 import fs from "node:fs/promises";
+import { constants as FS } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
@@ -20,221 +26,301 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
 
-const app = express();
+// Never let one bad request kill the whole server.
+process.on("unhandledRejection", err => console.error("unhandledRejection:", err));
+process.on("uncaughtException", err => console.error("uncaughtException:", err));
 
-app.use(cors());
-app.use(express.json({ limit: "10mb" }));
-
-const PORT = process.env.PORT || 10000;
+// ---------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------
+const VERSION = "3.0.0";
+const PORT = Number(process.env.PORT) || 10000;
 const API_TOKEN = process.env.MCP_AUTH_TOKEN || "";
 const GROQ_API_KEY = process.env.GROQ_API_KEY || "";
-const MAX_UPLOAD_MB = Number(process.env.MAX_UPLOAD_MB || 2048);
-const UPLOAD_DIR = path.join(os.tmpdir(), "jasmeet-ai-uploads");
+const MAX_UPLOAD_MB = Number(process.env.MAX_UPLOAD_MB) || 2048;
+const TEXT_MODEL = process.env.GROQ_TEXT_MODEL || "openai/gpt-oss-120b";
+const VISION_MODEL = process.env.GROQ_VISION_MODEL || "meta-llama/llama-4-scout-17b-16e-instruct";
+const WHISPER_MODEL = process.env.GROQ_WHISPER_MODEL || "whisper-large-v3-turbo";
 
-await fs.mkdir(UPLOAD_DIR, { recursive: true });
-
-const UPLOAD_PAGE = `<!doctype html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Jasmeet AI Connect</title>
-<style>
-body{font-family:Arial;background:#101522;color:#fff;padding:20px}
-main{max-width:600px;margin:auto}
-input,button{box-sizing:border-box;width:100%;padding:14px;margin:10px 0;border-radius:9px;border:0;font-size:16px}
-input{background:#fff;color:#111}
-button{background:#d8b45a;color:#111;font-weight:bold}
-#s{white-space:pre-wrap;overflow-wrap:anywhere}
-</style></head><body><main>
-<h2>Video upload</h2>
-<input id="t" type="password" placeholder="MCP_AUTH_TOKEN">
-<input id="f" type="file" accept="video/*">
-<button id="b">Upload</button>
-<p id="s"></p>
-</main>
-<script>
-const $ = id => document.getElementById(id);
-$("b").onclick = async () => {
-  const file = $("f").files[0];
-  if (!file) { $("s").textContent = "Video select karo"; return; }
-  const form = new FormData();
-  form.append("file", file);
-  $("b").disabled = true;
-  $("s").textContent = "Upload ho rahi hai...";
+// Upload folder. Set UPLOAD_DIR to a mounted persistent disk (for example /var/data/uploads)
+// so uploads survive restarts. If the folder is not writable we fall back to the temp folder.
+async function pickUploadDir() {
+  const fallback = path.join(os.tmpdir(), "jasmeet-ai-uploads");
+  const wanted = process.env.UPLOAD_DIR || fallback;
   try {
-    const r = await fetch("/upload", { method: "POST", headers: { Authorization: "Bearer " + $("t").value.trim() }, body: form });
-    const d = await r.json();
-    if (!r.ok) throw new Error(d.error);
-    $("s").textContent = "Ho gaya!\\nClaude ko bolo: meri video dekho aur suno\\nFile ID: " + d.fileId;
-  } catch (e) { $("s").textContent = "Error: " + e.message; }
-  $("b").disabled = false;
-};
-</script></body></html>`;
+    await fs.mkdir(wanted, { recursive: true });
+    await fs.access(wanted, FS.W_OK);
+    return wanted;
+  } catch (e) {
+    console.warn("UPLOAD_DIR not usable (" + wanted + "): " + e.message + ". Using " + fallback);
+    await fs.mkdir(fallback, { recursive: true });
+    return fallback;
+  }
+}
+const UPLOAD_DIR = await pickUploadDir();
 
-// ---- Video: frames (see) and speech to text (hear) ----
+// ===== VIDEO-CORE-START =====
 const run = promisify(execFile);
-const ff = args => run(ffmpegPath, ["-hide_banner", "-nostdin", ...args], {
-  timeout: 180000,
-  maxBuffer: 10 * 1024 * 1024
-});
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function ff(args, timeout = 300000) {
+  if (!ffmpegPath) throw new Error("FFmpeg binary is not available on this server.");
+  return run(ffmpegPath, ["-hide_banner", "-nostdin", ...args], { timeout, maxBuffer: 20 * 1024 * 1024 });
+}
+
+// Run fn over items with at most `limit` running at once; results keep the input order.
+async function mapLimit(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const i = next++;
+      if (i >= items.length) return;
+      results[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
 
 function uploadedPath(fileId) {
-  const name = path.basename(String(fileId));
-  if (name !== fileId) throw new Error("Invalid file ID.");
+  const id = String(fileId || "");
+  const name = path.basename(id);
+  if (!name || name !== id || name.startsWith(".")) throw new Error("Invalid file ID.");
   return path.join(UPLOAD_DIR, name);
+}
+
+const KNOWN_ASPECTS = [["9:16", 9 / 16], ["4:5", 4 / 5], ["1:1", 1], ["4:3", 4 / 3], ["16:9", 16 / 9], ["21:9", 21 / 9]];
+
+function nearestAspect(ratio) {
+  let best = KNOWN_ASPECTS[0];
+  for (const a of KNOWN_ASPECTS) {
+    if (Math.abs(Math.log(ratio / a[1])) < Math.abs(Math.log(ratio / best[1]))) best = a;
+  }
+  return best[0];
+}
+
+// ratio = displayed width / displayed height (after rotation and pixel aspect fix)
+function classify(ratio) {
+  if (!ratio || !Number.isFinite(ratio)) return { orientation: "unknown", aspectLabel: "unknown", ratio: 0 };
+  return {
+    orientation: ratio <= 1.05 ? "vertical" : "horizontal",
+    aspectLabel: nearestAspect(ratio),
+    ratio
+  };
+}
+
+// Reads the text that "ffmpeg -i file" prints and works out duration, size, rotation and orientation.
+function parseProbe(out) {
+  const text = String(out || "");
+  const dm = text.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+  const duration = dm ? Number(dm[1]) * 3600 + Number(dm[2]) * 60 + Number(dm[3]) : 0;
+  const hasAudio = /Stream #[^\n]*Audio:/.test(text);
+  const vline = (text.match(/Stream #[^\n]*Video:[^\n]*/) || [""])[0];
+  const hasVideo = vline.length > 0;
+
+  let width = 0;
+  let height = 0;
+  const wh = vline.match(/[,\s](\d{2,5})x(\d{2,5})(?=[\s,\[])/);
+  if (wh) { width = Number(wh[1]); height = Number(wh[2]); }
+
+  let sar = 1;
+  const sm = vline.match(/SAR\s+(\d+):(\d+)/);
+  if (sm && Number(sm[1]) > 0 && Number(sm[2]) > 0) sar = Number(sm[1]) / Number(sm[2]);
+
+  const fm = vline.match(/(\d+(?:\.\d+)?)\s*fps/);
+  const fps = fm ? Number(fm[1]) : 0;
+
+  // Phones often store a landscape frame plus a rotation flag. FFmpeg applies it when it decodes frames.
+  let rotation = 0;
+  const r1 = text.match(/displaymatrix:\s*rotation of\s*(-?\d+(?:\.\d+)?)\s*degrees/i);
+  const r2 = text.match(/\brotate\s*:\s*(-?\d+)/i);
+  if (r1) rotation = parseFloat(r1[1]);
+  else if (r2) rotation = parseInt(r2[1], 10);
+  rotation = ((Math.round(rotation) % 360) + 360) % 360;
+
+  let shownW = width * sar;
+  let shownH = height;
+  if (rotation === 90 || rotation === 270) [shownW, shownH] = [shownH, shownW];
+  const ratio = shownW && shownH ? shownW / shownH : 0;
+
+  return {
+    duration, hasVideo, hasAudio, fps, rotation,
+    width: Math.round(shownW), height: Math.round(shownH),
+    ...classify(ratio)
+  };
 }
 
 async function probe(filePath) {
   let out = "";
   try {
-    out = (await ff(["-i", filePath])).stderr;
+    out = (await ff(["-i", filePath], 60000)).stderr || "";
   } catch (e) {
+    // FFmpeg exits with an error when no output file is given, but stderr still holds the stream info.
     out = e.stderr || "";
+    if (!out && e.code) throw e;
   }
-  const m = out.match(/Duration: (\d+):(\d+):(\d+(?:\.\d+)?)/);
-  return {
-    duration: m ? +m[1] * 3600 + +m[2] * 60 + +m[3] : 0,
-    hasVideo: /Stream #.*Video:/.test(out),
-    hasAudio: /Stream #.*Audio:/.test(out)
-  };
+  return parseProbe(out);
 }
 
-async function extractFrames(filePath, count, start, end) {
-  const info = await probe(filePath);
-  if (!info.hasVideo || !info.duration) throw new Error("No readable video found in this file.");
-  const from = Math.min(start ?? 0, info.duration);
-  const to = Math.min(end ?? info.duration, info.duration);
-  if (to <= from) throw new Error("endSeconds must be greater than startSeconds.");
+async function videoInfo(fileId) {
+  const p = uploadedPath(fileId);
+  let st;
+  try {
+    st = await fs.stat(p);
+  } catch {
+    throw new Error("File nahi mili: " + fileId + ". list_videos se sahi fileId lo. Server restart ke baad temporary files saaf ho jaati hain, to dobara upload karna padega.");
+  }
+  const info = await probe(p);
+  return { fileId: path.basename(p), path: p, sizeBytes: st.size, ...info };
+}
 
-  const content = [];
-  for (let i = 0; i < count; i++) {
-    const t = from + ((i + 0.5) * (to - from)) / count;
+// Picks frame times across [start, end], grabs one small JPEG per time, keeps the order.
+async function extractFrames(filePath, info, count, start, end) {
+  if (!info.hasVideo || !info.duration) throw new Error("Is file mein readable video nahi mili.");
+  const from = Math.max(0, Math.min(start ?? 0, info.duration));
+  const to = Math.min(end ?? info.duration, info.duration);
+  if (to <= from) throw new Error("endSeconds, startSeconds se bada hona chahiye.");
+
+  // Longest side 640 px; the frame comes out upright because FFmpeg applies the rotation flag.
+  const scale = info.orientation === "horizontal" ? "scale=640:-2" : "scale=-2:640";
+  const times = Array.from({ length: count }, (_, i) => from + ((i + 0.5) * (to - from)) / count);
+
+  const frames = await mapLimit(times, 3, async t => {
     const jpg = path.join(UPLOAD_DIR, crypto.randomUUID() + ".jpg");
     try {
-      await ff(["-ss", t.toFixed(2), "-i", filePath, "-frames:v", "1",
-        "-vf", "scale=480:480:force_original_aspect_ratio=decrease", "-q:v", "6", "-y", jpg]);
-      const data = (await fs.readFile(jpg)).toString("base64");
-      content.push({ type: "text", text: "Frame at " + t.toFixed(1) + "s" });
-      content.push({ type: "image", data, mimeType: "image/jpeg" });
-    } catch (e) {
-      content.push({ type: "text", text: "Frame at " + t.toFixed(1) + "s could not be read." });
+      await ff(["-ss", t.toFixed(2), "-i", filePath, "-frames:v", "1", "-vf", scale, "-q:v", "5", "-y", jpg], 60000);
+      return { t, data: (await fs.readFile(jpg)).toString("base64") };
+    } catch {
+      return { t, data: null };
     } finally {
       await fs.rm(jpg, { force: true });
     }
-  }
-  return content;
-}
-
-async function transcribeFile(filePath) {
-  if (!GROQ_API_KEY) throw new Error("GROQ_API_KEY is not set in Render.");
-  const info = await probe(filePath);
-  if (!info.hasAudio) return "This video has no audio track.";
-
-  const mp3 = path.join(UPLOAD_DIR, crypto.randomUUID() + ".mp3");
-  try {
-    await ff(["-i", filePath, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", "-y", mp3]);
-    const audio = await fs.readFile(mp3);
-    if (audio.length > 24 * 1024 * 1024) throw new Error("Audio is too long for Groq's free tier. Use a shorter video.");
-
-    const form = new FormData();
-    form.append("file", new Blob([audio], { type: "audio/mpeg" }), "audio.mp3");
-    form.append("model", "whisper-large-v3-turbo");
-    form.append("response_format", "verbose_json");
-
-    const r = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
-      method: "POST",
-      headers: { Authorization: "Bearer " + GROQ_API_KEY },
-      body: form,
-      signal: AbortSignal.timeout(180000)
-    });
-    if (!r.ok) throw new Error("Groq error " + r.status + ": " + (await r.text()).slice(0, 400));
-
-    const data = await r.json();
-    const lines = (data.segments || []).map(
-      x => "[" + x.start.toFixed(1) + "s - " + x.end.toFixed(1) + "s] " + x.text.trim()
-    );
-    return lines.length ? lines.join("\n") : (data.text || "No speech detected.");
-  } finally {
-    await fs.rm(mp3, { force: true });
-  }
-}
-
-const groq = GROQ_API_KEY ? new Groq({ apiKey: GROQ_API_KEY }) : null;
-
-function authenticate(req, res, next) {
-  if (!API_TOKEN) {
-    return res.status(503).json({ error: "MCP_AUTH_TOKEN is not set in Render." });
-  }
-
-  let token = req.headers.authorization?.replace(/^Bearer\s+/i, "") || "";
-  if (!token && typeof req.query.key === "string") {
-    token = req.query.key.replace(/ /g, "+");
-  }
-
-  const a = Buffer.from(API_TOKEN);
-  const b = Buffer.from(token);
-
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-    return res.status(401).json({ error: "Unauthorized" });
-  }
-
-  next();
-}
-
-// Simple upload page (no secrets inside; the token is typed by the user).
-app.get("/upload", (req, res) => {
-  res.type("html").send(UPLOAD_PAGE);
-});
-
-app.use("/api", authenticate);
-
-app.use("/upload", authenticate);
-app.use("/files", authenticate);
-
-const storage = multer.diskStorage({
-  destination: UPLOAD_DIR,
-  filename: (req, file, cb) => {
-    const safeName = crypto.randomUUID() + path.extname(file.originalname);
-    cb(null, safeName);
-  }
-});
-
-const upload = multer({
-  storage,
-  limits: {
-    fileSize: MAX_UPLOAD_MB * 1024 * 1024
-  }
-});
-
-function requireGroq(res) {
-  if (!groq) {
-    res.status(503).json({
-      error: "GROQ_API_KEY missing. Render Environment Variables mein add karo."
-    });
-    return false;
-  }
-  return true;
-}
-
-async function groqText(prompt) {
-  const response = await groq.chat.completions.create({
-    model: process.env.GROQ_TEXT_MODEL || "openai/gpt-oss-120b",
-    messages: [
-      {
-        role: "system",
-        content: "You are Jasmeet AI Connect, a professional video editing and content creation assistant. Give practical, structured answers."
-      },
-      {
-        role: "user",
-        content: prompt
-      }
-    ],
-    temperature: 0.7
   });
 
-  return response.choices?.[0]?.message?.content || "";
+  const items = [];
+  for (const f of frames) {
+    if (f.data) {
+      items.push({ type: "text", text: "Frame at " + f.t.toFixed(1) + "s" });
+      items.push({ type: "image", data: f.data, mimeType: "image/jpeg" });
+    } else {
+      items.push({ type: "text", text: "Frame at " + f.t.toFixed(1) + "s could not be read." });
+    }
+  }
+  return { items, from, to };
 }
 
+// Cuts the audio into mono 32 kbps MP3 chunks (default 15 minutes each) so every chunk is far below Groq's file limit.
+async function splitAudio(filePath, startSeconds, endSeconds, chunkSeconds = 900) {
+  const id = crypto.randomUUID();
+  const args = [];
+  if (startSeconds > 0) args.push("-ss", String(startSeconds));
+  args.push("-i", filePath);
+  if (endSeconds != null) args.push("-t", String(endSeconds - startSeconds));
+  args.push("-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k",
+    "-f", "segment", "-segment_time", String(chunkSeconds), "-reset_timestamps", "1",
+    "-y", path.join(UPLOAD_DIR, id + "_%03d.mp3"));
+  try {
+    await ff(args, 900000);
+  } catch (e) {
+    await removeParts(id);
+    throw e;
+  }
+  const names = (await fs.readdir(UPLOAD_DIR)).filter(n => n.startsWith(id + "_") && n.endsWith(".mp3")).sort();
+  return { id, files: names.map(n => path.join(UPLOAD_DIR, n)), chunkSeconds };
+}
 
-// ---- Editing apps catalog (suggestion list only; server does NOT control these apps) ----
+async function removeParts(id) {
+  try {
+    const names = (await fs.readdir(UPLOAD_DIR)).filter(n => n.startsWith(id + "_"));
+    await Promise.all(names.map(n => fs.rm(path.join(UPLOAD_DIR, n), { force: true })));
+  } catch { /* nothing to clean */ }
+}
+// ===== VIDEO-CORE-END =====
+
+// Leftover temp files (frames, audio chunks) older than 30 minutes are removed.
+async function cleanupTemp() {
+  try {
+    const now = Date.now();
+    for (const n of await fs.readdir(UPLOAD_DIR)) {
+      if (!(n.endsWith(".jpg") || /_\d{3}\.mp3$/.test(n))) continue;
+      const p = path.join(UPLOAD_DIR, n);
+      const st = await fs.stat(p).catch(() => null);
+      if (st && now - st.mtimeMs > 30 * 60 * 1000) await fs.rm(p, { force: true });
+    }
+  } catch { /* ignore */ }
+}
+await cleanupTemp();
+setInterval(cleanupTemp, 60 * 60 * 1000).unref();
+
+// ---------------------------------------------------------------------------
+// Format profiles: what to do for 9:16 and for 16:9
+// ---------------------------------------------------------------------------
+const FORMAT_PROFILES = {
+  vertical: {
+    key: "vertical",
+    label: "9:16 vertical (Shorts / Reels / TikTok)",
+    canvas: "1080x1920",
+    guide: [
+      "Canvas 1080x1920 (9:16). Keep the subject in the centre 60% of the frame.",
+      "Keep all text inside the safe zone: leave about 12% free at the top and about 22% at the bottom for app buttons and caption bars.",
+      "Captions: big and bold, 2-3 words per line, max 2 lines, placed around 55-65% of the screen height, highlight the key word.",
+      "Hook headline in the first 1-3 seconds, large, in the upper-middle area (below the top 12%).",
+      "Pacing: a visual change (cut, zoom, B-roll or text pop) every 1.5-3 seconds; punch-in zooms of 105-115%.",
+      "B-roll fills the full frame, or use a stacked split layout (top = visual, bottom = speaker or graphic).",
+      "Export: H.264 MP4, 1080x1920, 30 fps, 12-16 Mbps, AAC 192 kbps, loudness about -14 LUFS.",
+      "Cover frame 1080x1920 with the headline inside the safe zone."
+    ]
+  },
+  horizontal: {
+    key: "horizontal",
+    label: "16:9 horizontal (YouTube long video)",
+    canvas: "1920x1080",
+    guide: [
+      "Canvas 1920x1080 (16:9). Use rule-of-thirds framing and keep titles inside the central 90% (action safe).",
+      "Captions: lower third, 1-2 lines, up to about 42 characters per line, about 8-12% above the bottom edge.",
+      "Hook headline in the first 3-5 seconds, then a title card for each new section.",
+      "Pacing: a visual change every 3-6 seconds (cut, B-roll, zoom or graphic); a little breathing room between points is fine.",
+      "Use B-roll overlays, lower thirds, side-by-side comparisons and animated charts or maps where the topic needs them.",
+      "Export: H.264 MP4, 1920x1080, 30 fps (or the source fps), 10-16 Mbps, AAC 192 kbps, loudness about -14 LUFS.",
+      "Thumbnail 1280x720 (16:9), under 2 MB, large high-contrast text of at most 3-4 words."
+    ]
+  }
+};
+
+function makeFormat(kind, source, extra = {}) {
+  const p = FORMAT_PROFILES[kind === "horizontal" ? "horizontal" : "vertical"];
+  return { ...p, source, ...extra };
+}
+
+// Decides the format without ever asking the user.
+// Order: explicit choice > the real video (fileId) > platform/style words > duration > default vertical.
+async function resolveFormat({ fileId, orientation, platform = "", style = "", durationSeconds } = {}) {
+  const o = String(orientation || "auto").toLowerCase().replace(/\s/g, "");
+  if (o === "9:16" || o === "vertical") return makeFormat("vertical", "caller chose 9:16");
+  if (o === "16:9" || o === "horizontal") return makeFormat("horizontal", "caller chose 16:9");
+
+  let note = "";
+  if (fileId) {
+    try {
+      const info = await videoInfo(fileId);
+      if (info.hasVideo && info.orientation !== "unknown") {
+        return makeFormat(info.orientation, "detected from the video itself: " + info.width + "x" + info.height + " (" + info.aspectLabel + ")", { detected: info });
+      }
+    } catch (e) {
+      note = " (fileId could not be read: " + e.message + ")";
+    }
+  }
+  const hint = (String(platform) + " " + String(style)).toLowerCase();
+  if (/short|reel|tiktok|vertical|9\s*:\s*16/.test(hint)) return makeFormat("vertical", "platform/style words" + note);
+  if (/16\s*:\s*9|horizontal|landscape|long[\s-]?form|long video|youtube video/.test(hint)) return makeFormat("horizontal", "platform/style words" + note);
+  if (Number.isFinite(durationSeconds)) return makeFormat(durationSeconds > 75 ? "horizontal" : "vertical", "target duration " + durationSeconds + "s" + note);
+  return makeFormat("vertical", "default, no video given" + note);
+}
+
+// ---------------------------------------------------------------------------
+// Editing apps catalog (suggestion list only; server does NOT control these apps)
+// ---------------------------------------------------------------------------
 const EDITING_APPS = [
   { id: 1,  name: "Alight Motion", bestFor: "motion graphics, keyframe animation" },
   { id: 2,  name: "Node Video", bestFor: "advanced mobile editing, color grading" },
@@ -267,525 +353,95 @@ function searchApps(q) {
   return EDITING_APPS.filter(a => (a.name + " " + a.bestFor).toLowerCase().includes(t));
 }
 
-// ---- Google Search Console Verification ----
-app.get("/googled68eed7c752c5aad.html", (req, res) => {
-  res
-    .status(200)
-    .type("text/html")
-    .send("google-site-verification: googled68eed7c752c5aad.html");
-});
-
-// ---- Google Search Console Homepage Verification ----
-app.get("/", (req, res) => {
-  res.send(`<!DOCTYPE html>
-<html>
-<head>
-<meta name="google-site-verification" content="GiHiM6dEaQ9Esovu3Ogser3BtlKpGlBc_yLzTvFUFVw" />
-<title>Jasmeet AI Connect</title>
-</head>
-<body>
-<h1>Jasmeet AI Connect</h1>
-</body>
-</html>`);
-});
-
-app.get("/health", (req, res) => {
-  res.json({
-    status: "OK",
-    server: "Jasmeet AI Connect",
-    groqConfigured: Boolean(GROQ_API_KEY),
-    authConfigured: Boolean(API_TOKEN),
-    mcp: true,
-    ffmpeg: Boolean(ffmpegPath),
-    textModel: process.env.GROQ_TEXT_MODEL || "openai/gpt-oss-120b",
-    visionModel: process.env.GROQ_VISION_MODEL || "meta-llama/llama-4-scout-17b-16-instruct",
-    whisperModel: "whisper-large-v3"
-  });
-});
-
-app.get("/api/editing-apps", (req, res) => {
-  res.json({ status: "OK", count: EDITING_APPS.length, apps: searchApps(req.query.q) });
-});
-app.post("/api/script", async (req, res) => {
-  try {
-    if (!requireGroq(res)) return;
-
-    const {
-      topic = "",
-      platform = "YouTube Shorts",
-      durationSeconds = 45,
-      language = "Roman Hinglish"
-    } = req.body || {};
-
-    if (!topic.trim()) {
-      return res.status(400).json({ error: "topic required" });
-    }
-
-    const result = await groqText(`
-Create a viral video script.
-
-Topic: ${topic}
-Platform: ${platform}
-Duration: ${durationSeconds} seconds
-Language: ${language}
-
-Include:
-1. Strong hook
-2. Short engaging script
-3. Visual suggestions
-4. Sound effects
-5. Ending CTA
-6. Caption
-7. Pinned comment
-`);
-
-    res.json({ status: "OK", script: result });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.post("/api/editing-plan", async (req, res) => {
-  try {
-    if (!requireGroq(res)) return;
-
-    const { transcript = "", style = "viral short video" } = req.body || {};
-
-    const result = await groqText(`
-Create a detailed video editing plan.
-
-Transcript:
-${transcript}
-
-Editing style: ${style}
-
-Include:
-- Cut timing and pacing
-- B-roll suggestions
-- Captions
-- Zooms and transitions
-- Sound effects
-- Background music mood
-- Motion graphics
-- Retention improvement
-- Final export recommendations
-- Recommended apps: for each step, suggest the best app ONLY from the list below (name + why)
-
-Available apps:
-${APPS_GUIDE}
-
-Do not claim to edit the actual timeline or control any app. Return an actionable editing plan.
-`);
-
-    res.json({ status: "OK", editingPlan: result });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.post("/api/motion-graphics", async (req, res) => {
-  try {
-    if (!requireGroq(res)) return;
-
-    const { topic = "", style = "professional" } = req.body || {};
-
-    const result = await groqText(`
-Create motion graphics instructions.
-
-Topic: ${topic}
-Style: ${style}
-
-Give:
-- On-screen text
-- Animation style
-- Timing
-- Colors
-- Transitions
-- Effects
-- Editor implementation instructions
-`);
-
-    res.json({ status: "OK", motionGraphics: result });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.post("/api/thumbnail-brief", async (req, res) => {
-  try {
-    if (!requireGroq(res)) return;
-
-    const { topic = "", platform = "YouTube" } = req.body || {};
-
-    const result = await groqText(`
-Create a professional thumbnail design brief.
-
-Topic: ${topic}
-Platform: ${platform}
-
-Include:
-- Composition
-- Background
-- Subject
-- Lighting
-- Color palette
-- Text placement
-- Emotion
-- Image generation prompt
-`);
-
-    res.json({ status: "OK", thumbnailBrief: result });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.post("/api/adobe-assistant", async (req, res) => {
-  try {
-    if (!requireGroq(res)) return;
-
-    const { request = "", editor = "Adobe Premiere Pro" } = req.body || {};
-
-    const result = await groqText(`
-You are an Adobe editing assistant.
-
-Editor: ${editor}
-User request: ${request}
-
-Give beginner-friendly exact editing instructions.
-Explain cuts, effects, captions, audio, transitions and export settings.
-Do not claim that you directly control the Adobe timeline.
-`);
-
-    res.json({ status: "OK", instructions: result });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.post("/api/feedback", async (req, res) => {
-  try {
-    const { feedback = "" } = req.body || {};
-
-    const file = path.join(UPLOAD_DIR, "feedback.json");
-
-    let oldData = [];
-
-    try {
-      oldData = JSON.parse(await fs.readFile(file, "utf8"));
-    } catch {}
-
-    oldData.push({
-      feedback,
-      createdAt: new Date().toISOString()
-    });
-
-    await fs.writeFile(file, JSON.stringify(oldData, null, 2));
-
-    res.json({
-      status: "OK",
-      message: "Feedback stored temporarily"
-    });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.post("/upload", upload.single("file"), (req, res) => {
-  if (!req.file) {
-    return res.status(400).json({ error: "file required" });
-  }
-
-  res.json({
-    status: "OK",
-    fileId: req.file.filename,
-    originalName: req.file.originalname,
-    sizeBytes: req.file.size,
-    message: "File uploaded to temporary server storage"
-  });
-});
-
-app.get("/files", async (req, res) => {
-  try {
-    const files = await fs.readdir(UPLOAD_DIR);
-
-    res.json({
-      status: "OK",
-      files
-    });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.post("/api/transcribe", upload.single("file"), async (req, res) => {
-  try {
-    if (!requireGroq(res)) return;
-
-    if (!req.file) {
-      return res.status(400).json({ error: "Audio file required" });
-    }
-
-    const transcription = await groq.audio.transcriptions.create({
-      file: await fs.open(req.file.path).then(async handle => {
-        await handle.close();
-        return {
-          path: req.file.path,
-          name: req.file.originalname
-        };
-      }),
-      model: "whisper-large-v3",
-      response_format: "verbose_json"
-    });
-
-    res.json({
-      status: "OK",
-      transcription
-    });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.post("/api/analyze-video", upload.single("file"), async (req, res) => {
-  try {
-    if (!requireGroq(res)) return;
-
-    if (!req.file) {
-      return res.status(400).json({ error: "Video file required" });
-    }
-
-    const result = await groqText(`
-Analyze this uploaded video.
-
-Filename: ${req.file.originalname}
-File size: ${req.file.size}
-
-Important: Actual video frames have not been visually sent to the AI.
-Give a preliminary analysis workflow and explain that frame-based analysis requires FFmpeg extraction and a vision model.
-`);
-
-    res.json({
-      status: "OK",
-      analysis: result
-    });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});function createMcpServer() {
-const mcp = new McpServer({
-  name: "Jasmeet AI Connect",
-  version: "2.0.0"
-});
-
-mcp.tool(
-  "generate_video_script",
-  "Generate a video script with AI",
-  {
-    topic: z.string(),
-    platform: z.string().optional(),
-    durationSeconds: z.number().optional(),
-    language: z.string().optional()
-  },
-  async ({ topic, platform = "YouTube Shorts", durationSeconds = 45, language = "Roman Hinglish" }) => {
-    if (!groq) {
-      return {
-        content: [{ type: "text", text: "GROQ_API_KEY missing" }]
-      };
-    }
-
-    const result = await groqText(`
-Create a video script.
-Topic: ${topic}
-Platform: ${platform}
-Duration: ${durationSeconds}
-Language: ${language}
-Include hook, script, visuals, SFX and CTA.
-`);
-
-    return {
-      content: [{ type: "text", text: result }]
-    };
-  }
-);
-
-mcp.tool(
-  "create_editing_plan",
-  "Generate a professional video editing plan",
-  {
-    transcript: z.string(),
-    style: z.string().optional()
-  },
-  async ({ transcript, style = "viral short video" }) => {
-    if (!groq) {
-      return {
-        content: [{ type: "text", text: "GROQ_API_KEY missing" }]
-      };
-    }
-
-    const result = await groqText(`
-Create a detailed video editing plan.
-Transcript: ${transcript}
-Style: ${style}
-Include:
-- Cuts and pacing
-- B-roll suggestions
-- Captions (Roman English/Hinglish only, never Devanagari)
-- Transitions and zooms
-- SFX and background music mood
-- Motion graphics: on-screen text (Roman Hinglish), animation style, exact timing, colors, and where each one appears in the video
-- Retention improvement tips
-- Recommended apps: for each step, suggest the best app ONLY from the list below (name + short reason)
-
-Available apps:
-${APPS_GUIDE}
-
-Do not claim to edit the actual timeline or control any app. Return an actionable plan.
-`);
-
-    return {
-      content: [{ type: "text", text: result }]
-    };
-  }
-);
-
-mcp.tool(
-  "create_thumbnail_brief",
-  "Create a thumbnail design brief",
-  {
-    topic: z.string(),
-    platform: z.string().optional()
-  },
-  async ({ topic, platform = "YouTube" }) => {
-    if (!groq) {
-      return {
-        content: [{ type: "text", text: "GROQ_API_KEY missing" }]
-      };
-    }
-
-    const result = await groqText(`
-Create a thumbnail brief.
-Topic: ${topic}
-Platform: ${platform}
-Include composition, background, subject, lighting, colors and image prompt.
-`);
-
-    return {
-      content: [{ type: "text", text: result }]
-    };
-  }
-);
-
-const fail = text => ({ content: [{ type: "text", text }], isError: true });
-
-mcp.tool(
-  "list_editing_apps",
-  "List the 21 video/photo editing apps this server knows (name + best use). Optional search word. Suggestion list only; apps are not controlled by this server.",
-  { query: z.string().optional() },
-  async ({ query }) => {
-    const apps = searchApps(query);
-    const text = apps.length
-      ? apps.map(a => a.id + ". " + a.name + " - " + a.bestFor).join("\n")
-      : "No app matched that search.";
-    return { content: [{ type: "text", text }] };
-  }
-);
-
-mcp.tool(
-  "list_videos",
-  "List the files the user has uploaded, with their fileIds.",
-  {},
-  async () => {
-    const names = await fs.readdir(UPLOAD_DIR);
-    const out = [];
-    for (const name of names) {
-      if (/\.(jpg|mp3|json)$/i.test(name)) continue;
-      const st = await fs.stat(path.join(UPLOAD_DIR, name));
-      out.push({ fileId: name, sizeBytes: st.size, uploadedAt: st.mtime.toISOString() });
-    }
-    return { content: [{ type: "text", text: JSON.stringify(out) }] };
-  }
-);
-
-mcp.tool(
-  "see_video",
-  "Look at an uploaded video: returns still frames as images, spread evenly over the given time range.",
-  {
-    fileId: z.string(),
-    frames: z.number().int().min(1).max(12).default(8),
-    startSeconds: z.number().min(0).optional(),
-    endSeconds: z.number().min(0).optional()
-  },
-  async ({ fileId, frames, startSeconds, endSeconds }) => {
-    try {
-      const file = uploadedPath(fileId);
-      await fs.access(file);
-      return { content: await extractFrames(file, frames, startSeconds, endSeconds) };
-    } catch (e) {
-      return fail("Could not read frames: " + e.message);
-    }
-  }
-);
-
-mcp.tool(
-  "hear_video",
-  "Listen to an uploaded video: returns a timestamped speech-to-text transcript of its audio.",
-  { fileId: z.string() },
-  async ({ fileId }) => {
-    try {
-      const file = uploadedPath(fileId);
-      await fs.access(file);
-      return { content: [{ type: "text", text: await transcribeFile(file) }] };
-    } catch (e) {
-      return fail("Could not transcribe: " + e.message);
-    }
-  }
-);
-
-return mcp;
+// ---------------------------------------------------------------------------
+// Groq: text generation and speech to text
+// ---------------------------------------------------------------------------
+const groq = GROQ_API_KEY ? new Groq({ apiKey: GROQ_API_KEY, maxRetries: 3, timeout: 120000 }) : null;
+
+const SYSTEM_PROMPT =
+  "You are Jasmeet AI Connect, a professional video editing and content creation assistant. " +
+  "Give practical, structured, COMPLETE answers: finish every section you start. " +
+  "Write all captions, on-screen text, hooks and scripts in Roman English / Roman Hinglish only. Never use Devanagari script. " +
+  "Never ask the user which aspect ratio to use: the format is already decided for you.";
+
+async function groqChat({ system = SYSTEM_PROMPT, prompt = "", messages = null, maxTokens = 7000, temperature = 0.7 } = {}) {
+  if (!groq) throw new Error("GROQ_API_KEY Render ke Environment Variables mein set nahi hai.");
+  const body = {
+    model: TEXT_MODEL,
+    messages: [{ role: "system", content: system }, ...(messages || [{ role: "user", content: prompt }])],
+    temperature,
+    max_completion_tokens: maxTokens
+  };
+  // gpt-oss models spend tokens on hidden reasoning; "low" keeps the answer from being cut off.
+  if (/gpt-oss/i.test(TEXT_MODEL)) body.reasoning_effort = "low";
+
+  const resp = await groq.chat.completions.create(body);
+  const choice = resp.choices?.[0];
+  const text = (choice?.message?.content || "").trim();
+  if (!text) throw new Error("Model ne khaali jawab diya (finish_reason: " + (choice?.finish_reason || "unknown") + "). Dobara try karo.");
+  return choice.finish_reason === "length"
+    ? text + "\n\n[Note: output limit par ruk gaya. 'continue' bolo ya section chhota karo.]"
+    : text;
 }
 
-app.post("/mcp", authenticate, async (req, res) => {
-  const server = createMcpServer();
-  const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: undefined
-  });
+// Very long transcripts are compressed part by part first, so the plan prompt stays inside Groq's limits.
+async function fitTranscript(raw) {
+  const t = String(raw || "").trim();
+  if (t.length <= 12000) return t;
 
-  res.on("close", () => {
-    transport.close();
-    server.close();
-  });
+  const windows = [];
+  let cur = [];
+  let size = 0;
+  for (const line of t.split("\n")) {
+    if (size + line.length > 9000 && cur.length) { windows.push(cur.join("\n")); cur = []; size = 0; }
+    cur.push(line);
+    size += line.length + 1;
+  }
+  if (cur.length) windows.push(cur.join("\n"));
 
-  try {
-    await server.connect(transport);
-    await transport.handleRequest(req, res, req.body);
-  } catch (error) {
-    console.error("MCP error:", error);
-    if (!res.headersSent) {
-      res.status(500).json({ error: "MCP request failed" });
+  if (windows.length > 14) {
+    return t.slice(0, 6000) + "\n...[beech ka hissa bahut lamba tha, chhota kiya gaya]...\n" + t.slice(-5000);
+  }
+  const parts = [];
+  for (const w of windows) {
+    try {
+      parts.push(await groqChat({
+        system: "You compress video transcripts. Keep timestamps. Roman letters only.",
+        prompt: "Compress this transcript part into its key beats with timestamps, strongest quotable lines and any facts or numbers. Max 1500 characters.\n\n" + w,
+        maxTokens: 1200,
+        temperature: 0.2
+      }));
+    } catch {
+      parts.push(w.slice(0, 800));
     }
+    await sleep(800);
   }
-});
+  return "(Lamba transcript " + windows.length + " parts mein compress kiya gaya, order same hai)\n" + parts.join("\n---\n");
+}
 
-app.get("/mcp", (req, res) => {
-  res.status(405).set("Allow", "POST").send("MCP requires POST requests.");
-});
-
-app.use((error, req, res, next) => {
-  console.error(error);
-
-  if (error instanceof multer.MulterError) {
-    return res.status(413).json({
-      error: "Upload too large or upload limit exceeded",
-      details: error.message
-    });
+// Groq returns 429/5xx sometimes. Retry with the wait Groq asks for (max 25 s per wait).
+async function fetchRetry(makeRequest, tries = 4) {
+  let last;
+  for (let a = 0; a < tries; a++) {
+    let r;
+    try {
+      r = await makeRequest();
+    } catch (e) {
+      last = e;
+      await sleep(1500 * (a + 1));
+      continue;
+    }
+    if (r.ok) return r;
+    const body = (await r.text()).slice(0, 300);
+    last = new Error("Groq error " + r.status + ": " + body);
+    if (r.status !== 429 && r.status < 500) throw last;
+    const ra = parseFloat(r.headers.get("retry-after"));
+    await sleep(Math.min(Number.isFinite(ra) ? ra * 1000 : 2000 * (a + 1), 25000));
   }
+  throw last;
+}
 
-  res.status(500).json({
-    error: error.message || "Internal server error"
-  });
-});
-
-app.listen(PORT, () => {
-  console.log(`Jasmeet AI Connect running on port ${PORT}`);
-});
+async function whisper(buffer, hinglish) {
+  const r = await fetchRetry(() => {
+    const form = new FormData();
+    form.append("file", new Blob([buffer], { type: "audio/mpeg" }), "audio.
