@@ -500,7 +500,6 @@ app.post("/api/feedback", async (req, res) => {
     const file = path.join(UPLOAD_DIR, "feedback.json");
 
     let oldData = [];
-
     try {
       oldData = JSON.parse(await fs.readFile(file, "utf8"));
     } catch {}
@@ -604,220 +603,873 @@ Give a preliminary analysis workflow and explain that frame-based analysis requi
   }
 });
 
-function createMcpServer() {
-const mcp = new McpServer({
-  name: "Jasmeet AI Connect",
-  version: "2.0.0"
-});
+// =====================================================================
+// ===== YouTube channel tools (ADDED - nothing above this was removed) =====
+// Needs these Render Environment Variables (values never go in chat):
+//   YOUTUBE_API_KEY   - reading public channel/video/comment data
+//   YT_CLIENT_ID, YT_CLIENT_SECRET, YT_REFRESH_TOKEN - posting replies + private analytics
+//   YT_CHANNEL        - default channel handle (example: @FactTazic) or channel ID (UC...)
+//   AUTO_REPLY        - ON or OFF (default OFF)
+//   MAX_AUTO_REPLIES  - max automatic replies per run (default 10, hard cap 25)
+//   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID - optional, to receive the weekly report
+// A value of NOT_SET counts as "not set".
+// =====================================================================
+const YT_API_KEY = process.env.YOUTUBE_API_KEY || "";
+const YT_CLIENT_ID = process.env.YT_CLIENT_ID || "";
+const YT_CLIENT_SECRET = process.env.YT_CLIENT_SECRET || "";
+const YT_REFRESH_TOKEN = process.env.YT_REFRESH_TOKEN || "";
+const YT_CHANNEL = process.env.YT_CHANNEL || "";
+const TG_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
+const TG_CHAT = process.env.TELEGRAM_CHAT_ID || "";
 
-mcp.tool(
-  "generate_video_script",
-  "Generate a video script with AI",
-  {
-    topic: z.string(),
-    platform: z.string().optional(),
-    durationSeconds: z.number().optional(),
-    language: z.string().optional()
-  },
-  async ({ topic, platform = "YouTube Shorts", durationSeconds = 45, language = "Roman Hinglish" }) => {
-    if (!groq) {
-      return {
-        content: [{ type: "text", text: "GROQ_API_KEY missing" }]
-      };
-    }
+const isSet = v => Boolean(v) && String(v).trim() !== "" && String(v).trim() !== "NOT_SET";
+const hasOAuth = () => isSet(YT_CLIENT_ID) && isSet(YT_CLIENT_SECRET) && isSet(YT_REFRESH_TOKEN);
+const autoReplyOn = () => String(process.env.AUTO_REPLY || "OFF").trim().toUpperCase() === "ON";
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-    const result = await groqText(`
-Create a video script.
-Topic: ${topic}
-Platform: ${platform}
-Duration: ${durationSeconds}
-Language: ${language}
-Include hook, script, visuals, SFX and CTA.
-`);
+let ytTokenCache = { token: "", expiresAt: 0 };
 
-    return {
-      content: [{ type: "text", text: result }]
-    };
+async function ytAccessToken() {
+  if (!hasOAuth()) {
+    throw new Error("YouTube login is not set: add YT_CLIENT_ID, YT_CLIENT_SECRET and YT_REFRESH_TOKEN in Render.");
   }
-);
+  if (ytTokenCache.token && Date.now() < ytTokenCache.expiresAt - 60000) return ytTokenCache.token;
 
-mcp.tool(
-  "create_editing_plan",
-  "Generate a professional video editing plan",
-  {
-    transcript: z.string(),
-    style: z.string().optional()
-  },
-  async ({ transcript, style = "viral short video" }) => {
-    if (!groq) {
-      return {
-        content: [{ type: "text", text: "GROQ_API_KEY missing" }]
-      };
-    }
-
-    const result = await groqText(`
-Create a detailed video editing plan.
-Transcript: ${transcript}
-Style: ${style}
-Include:
-- Cuts and pacing
-- B-roll suggestions
-- Captions (Roman English/Hinglish only, never Devanagari)
-- Transitions and zooms
-- SFX and background music mood
-- Motion graphics: on-screen text (Roman Hinglish), animation style, exact timing, colors, and where each one appears in the video
-- Retention improvement tips
-- Recommended apps: for each step, suggest the best app ONLY from the list below (name + short reason)
-
-Available apps:
-${APPS_GUIDE}
-
-Do not claim to edit the actual timeline or control any app. Return an actionable plan.
-`);
-
-    return {
-      content: [{ type: "text", text: result }]
-    };
+  const r = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: YT_CLIENT_ID,
+      client_secret: YT_CLIENT_SECRET,
+      refresh_token: YT_REFRESH_TOKEN,
+      grant_type: "refresh_token"
+    }),
+    signal: AbortSignal.timeout(30000)
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || !d.access_token) {
+    throw new Error("Google login failed: " + (d.error_description || d.error || r.status));
   }
-);
-
-mcp.tool(
-  "create_thumbnail_brief",
-  "Create a thumbnail design brief",
-  {
-    topic: z.string(),
-    platform: z.string().optional()
-  },
-  async ({ topic, platform = "YouTube" }) => {
-    if (!groq) {
-      return {
-        content: [{ type: "text", text: "GROQ_API_KEY missing" }]
-      };
-    }
-
-    const result = await groqText(`
-Create a thumbnail brief.
-Topic: ${topic}
-Platform: ${platform}
-Include composition, background, subject, lighting, colors and image prompt.
-`);
-
-    return {
-      content: [{ type: "text", text: result }]
-    };
-  }
-);
-
-const fail = text => ({ content: [{ type: "text", text }], isError: true });
-
-mcp.tool(
-  "list_editing_apps",
-  "List the 21 video/photo editing apps this server knows (name + best use). Optional search word. Suggestion list only; apps are not controlled by this server.",
-  { query: z.string().optional() },
-  async ({ query }) => {
-    const apps = searchApps(query);
-    const text = apps.length
-      ? apps.map(a => a.id + ". " + a.name + " - " + a.bestFor).join("\n")
-      : "No app matched that search.";
-    return { content: [{ type: "text", text }] };
-  }
-);
-
-mcp.tool(
-  "list_videos",
-  "List the files the user has uploaded, with their fileIds.",
-  {},
-  async () => {
-    const names = await fs.readdir(UPLOAD_DIR);
-    const out = [];
-    for (const name of names) {
-      if (/\.(jpg|mp3|json)$/i.test(name)) continue;
-      const st = await fs.stat(path.join(UPLOAD_DIR, name));
-      out.push({ fileId: name, sizeBytes: st.size, uploadedAt: st.mtime.toISOString() });
-    }
-    return { content: [{ type: "text", text: JSON.stringify(out) }] };
-  }
-);
-
-mcp.tool(
-  "see_video",
-  "Look at an uploaded video: returns still frames as images, spread evenly over the given time range.",
-  {
-    fileId: z.string(),
-    frames: z.number().int().min(1).max(12).default(8),
-    startSeconds: z.number().min(0).optional(),
-    endSeconds: z.number().min(0).optional()
-  },
-  async ({ fileId, frames, startSeconds, endSeconds }) => {
-    try {
-      const file = uploadedPath(fileId);
-      await fs.access(file);
-      return { content: await extractFrames(file, frames, startSeconds, endSeconds) };
-    } catch (e) {
-      return fail("Could not read frames: " + e.message);
-    }
-  }
-);
-
-mcp.tool(
-  "hear_video",
-  "Listen to an uploaded video: returns a timestamped speech-to-text transcript of its audio.",
-  { fileId: z.string() },
-  async ({ fileId }) => {
-    try {
-      const file = uploadedPath(fileId);
-      await fs.access(file);
-      return { content: [{ type: "text", text: await transcribeFile(file) }] };
-    } catch (e) {
-      return fail("Could not transcribe: " + e.message);
-    }
-  }
-);
-
-return mcp;
+  ytTokenCache = { token: d.access_token, expiresAt: Date.now() + Number(d.expires_in || 3600) * 1000 };
+  return ytTokenCache.token;
 }
 
-app.post("/mcp", authenticate, async (req, res) => {
-  const server = createMcpServer();
-  const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: undefined
-  });
+// GET on the YouTube Data API. Uses the API key when available, else the OAuth login.
+async function ytGet(endpoint, params = {}, forceOAuth = false) {
+  const url = new URL("https://www.googleapis.com/youtube/v3/" + endpoint);
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
+  }
+  const headers = {};
+  if (!forceOAuth && isSet(YT_API_KEY)) {
+    url.searchParams.set("key", YT_API_KEY);
+  } else if (hasOAuth()) {
+    headers.Authorization = "Bearer " + (await ytAccessToken());
+  } else {
+    throw new Error("YOUTUBE_API_KEY is not set in Render.");
+  }
+  const r = await fetch(url, { headers, signal: AbortSignal.timeout(30000) });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error("YouTube API " + r.status + ": " + (data.error?.message || "request failed"));
+  return data;
+}
 
-  res.on("close", () => {
-    transport.close();
-    server.close();
-  });
+function parseIsoDuration(iso) {
+  const m = String(iso || "").match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/);
+  if (!m) return 0;
+  return (+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0);
+}
 
+function median(list) {
+  const a = list.filter(n => Number.isFinite(n)).sort((x, y) => x - y);
+  if (!a.length) return 0;
+  const mid = Math.floor(a.length / 2);
+  return a.length % 2 ? a[mid] : (a[mid - 1] + a[mid]) / 2;
+}
+
+async function resolveChannel(input) {
+  const q = String(input || (isSet(YT_CHANNEL) ? YT_CHANNEL : "")).trim();
+  const params = { part: "snippet,contentDetails,statistics" };
+  let forceOAuth = false;
+
+  if (!q) {
+    if (!hasOAuth()) throw new Error("Channel batao (example: @FactTazic) ya Render me YT_CHANNEL set karo.");
+    params.mine = "true";
+    forceOAuth = true;
+  } else if (/^UC[\w-]{22}$/.test(q)) {
+    params.id = q;
+  } else {
+    params.forHandle = q.startsWith("@") ? q : "@" + q;
+  }
+
+  const d = await ytGet("channels", params, forceOAuth);
+  const c = d.items?.[0];
+  if (!c) throw new Error("Channel not found: " + (q || "mine") + ". Handle/ID check karo.");
+  return {
+    id: c.id,
+    title: c.snippet?.title || "",
+    handle: c.snippet?.customUrl || "",
+    uploads: c.contentDetails?.relatedPlaylists?.uploads,
+    subscribers: c.statistics?.hiddenSubscriberCount ? null : Number(c.statistics?.subscriberCount || 0),
+    totalViews: Number(c.statistics?.viewCount || 0),
+    videoCount: Number(c.statistics?.videoCount || 0)
+  };
+}
+
+function normalizeVideo(v) {
+  const published = new Date(v.snippet?.publishedAt || Date.now());
+  const ageDays = Math.max((Date.now() - published.getTime()) / 86400000, 0);
+  const views = Number(v.statistics?.viewCount || 0);
+  return {
+    id: v.id,
+    title: v.snippet?.title || "",
+    description: v.snippet?.description || "",
+    tags: v.snippet?.tags || [],
+    publishedAt: published.toISOString(),
+    ageDays,
+    views,
+    likes: Number(v.statistics?.likeCount || 0),
+    comments: Number(v.statistics?.commentCount || 0),
+    durationSec: parseIsoDuration(v.contentDetails?.duration),
+    viewsPerDay: views / Math.max(ageDays, 1)
+  };
+}
+
+async function videosByIds(ids) {
+  const out = [];
+  for (let i = 0; i < ids.length; i += 50) {
+    const d = await ytGet("videos", { part: "snippet,statistics,contentDetails", id: ids.slice(i, i + 50).join(",") });
+    for (const v of d.items || []) out.push(normalizeVideo(v));
+  }
+  return out;
+}
+
+async function recentVideos(ch, count = 20) {
+  const ids = [];
+  let pageToken = "";
+  while (ids.length < count) {
+    const d = await ytGet("playlistItems", {
+      part: "contentDetails",
+      playlistId: ch.uploads,
+      maxResults: Math.min(50, count - ids.length),
+      pageToken
+    });
+    for (const it of d.items || []) ids.push(it.contentDetails.videoId);
+    if (!d.nextPageToken) break;
+    pageToken = d.nextPageToken;
+  }
+  const videos = await videosByIds(ids);
+  return videos.sort((a, b) => new Date(b.publishedAt) - new Date(a.publishedAt));
+}
+
+const fmtDur = s => Math.floor(s / 60) + "m" + String(s % 60).padStart(2, "0") + "s";
+const fmtDay = iso => iso.slice(0, 10);
+
+function videoLine(v, i) {
+  return (i + 1) + ". [" + fmtDay(v.publishedAt) + "] " + v.title +
+    " | " + v.views + " views | " + Math.round(v.viewsPerDay) + "/day | " +
+    v.likes + " likes | " + v.comments + " comments | " + fmtDur(v.durationSec) +
+    " | id " + v.id;
+}
+
+function channelHeader(ch) {
+  return "Channel: " + ch.title + (ch.handle ? " (" + ch.handle + ")" : "") +
+    " | subscribers: " + (ch.subscribers === null ? "hidden" : ch.subscribers) +
+    " | total views: " + ch.totalViews + " | videos: " + ch.videoCount;
+}
+
+async function analyzeChannelText(channelInput, count = 20) {
+  const ch = await resolveChannel(channelInput);
+  const videos = await recentVideos(ch, count);
+  if (!videos.length) return channelHeader(ch) + "\nIs channel pe abhi koi public video nahi mili.";
+
+  // Videos younger than 2 days are not fair to rank (views still coming in).
+  const ranked = videos.filter(v => v.ageDays >= 2);
+  const med = median(ranked.map(v => v.viewsPerDay));
+  const byPerf = [...ranked].sort((a, b) => b.viewsPerDay - a.viewsPerDay);
+
+  const lines = [];
+  lines.push(channelHeader(ch));
+  lines.push("Videos checked: " + videos.length + " (latest first). Median views/day (videos 2+ days old): " + Math.round(med));
+  lines.push("");
+  lines.push("ALL VIDEOS:");
+  videos.forEach((v, i) => lines.push(videoLine(v, i)));
+  if (byPerf.length >= 2) {
+    lines.push("");
+    lines.push("BEST (views/day):");
+    byPerf.slice(0, 3).forEach((v, i) => lines.push(videoLine(v, i)));
+    lines.push("");
+    lines.push("WEAKEST (views/day):");
+    byPerf.slice(-3).reverse().forEach((v, i) => lines.push(videoLine(v, i)));
+  }
+  lines.push("");
+  lines.push("Note: views, likes, comments public data hain. Retention aur CTR sirf YouTube Studio / private analytics se aate hain.");
+  return lines.join("\n");
+}
+
+async function groqAsk(system, user, temperature = 0.5) {
+  if (!groq) throw new Error("GROQ_API_KEY missing in Render.");
+  const response = await groq.chat.completions.create({
+    model: process.env.GROQ_TEXT_MODEL || "openai/gpt-oss-120b",
+    messages: [
+      { role: "system", content: system },
+      { role: "user", content: user }
+    ],
+    temperature,
+    max_completion_tokens: Number(process.env.GROQ_MAX_TOKENS || 8000)
+  });
+  return response.choices?.[0]?.message?.content || "";
+}
+
+const ANALYST_SYSTEM =
+  "You are a careful YouTube growth analyst for a Hindi/Hinglish fact channel. " +
+  "Use ONLY the numbers and text given to you. Never invent statistics, retention, CTR or reasons that the data does not show. " +
+  "When the data cannot prove a cause, say 'possible reason' and say what to check in YouTube Studio. " +
+  "Write in simple Roman Hinglish, short points, practical.";
+
+// Private analytics for one video (needs yt-analytics.readonly scope). Returns text or a short note.
+async function privateVideoAnalytics(video) {
+  if (!hasOAuth()) return "Private analytics: OAuth set nahi hai, isliye retention nahi dekh paya.";
   try {
-    await server.connect(transport);
-    await transport.handleRequest(req, res, req.body);
-  } catch (error) {
-    console.error("MCP error:", error);
-    if (!res.headersSent) {
-      res.status(500).json({ error: "MCP request failed" });
+    const token = await ytAccessToken();
+    const url = new URL("https://youtubeanalytics.googleapis.com/v2/reports");
+    url.searchParams.set("ids", "channel==MINE");
+    url.searchParams.set("startDate", fmtDay(video.publishedAt));
+    url.searchParams.set("endDate", new Date().toISOString().slice(0, 10));
+    url.searchParams.set("metrics", "views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,subscribersGained");
+    url.searchParams.set("filters", "video==" + video.id);
+    const r = await fetch(url, { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(30000) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) return "Private analytics nahi mili: " + (d.error?.message || r.status);
+    const row = d.rows?.[0];
+    if (!row) return "Private analytics: abhi data nahi mila.";
+    return "Private analytics: views " + row[0] + ", watch minutes " + row[1] +
+      ", avg view duration " + row[2] + "s, avg viewed " + Number(row[3]).toFixed(1) + "%, subscribers gained " + row[4];
+  } catch (e) {
+    return "Private analytics nahi mili: " + e.message;
+  }
+}
+
+async function whyNotViralText(videoId, channelInput) {
+  const id = String(videoId || "").trim().replace(/^.*(?:v=|youtu\.be\/|shorts\/)/, "").slice(0, 11);
+  const [video] = await videosByIds([id]);
+  if (!video) throw new Error("Video not found: " + videoId);
+
+  let compare = "Channel comparison available nahi (channel resolve nahi hua).";
+  try {
+    const ch = await resolveChannel(channelInput);
+    const vids = (await recentVideos(ch, 30)).filter(v => v.ageDays >= 2 && v.id !== video.id);
+    const med = median(vids.map(v => v.viewsPerDay));
+    compare = "Channel median views/day (last " + vids.length + " videos): " + Math.round(med) +
+      ". This video: " + Math.round(video.viewsPerDay) + "/day" +
+      (med ? " (" + (video.viewsPerDay / med).toFixed(2) + "x of median)." : ".");
+  } catch (e) {
+    compare = "Channel comparison nahi ho paya: " + e.message;
+  }
+
+  const priv = await privateVideoAnalytics(video);
+  const facts =
+    "Title: " + video.title + "\nPublished: " + fmtDay(video.publishedAt) + " (" + video.ageDays.toFixed(1) + " days ago)" +
+    "\nDuration: " + fmtDur(video.durationSec) + "\nViews: " + video.views + " | Likes: " + video.likes + " | Comments: " + video.comments +
+    "\nViews/day: " + Math.round(video.viewsPerDay) + "\n" + compare + "\n" + priv +
+    "\nTags: " + (video.tags.slice(0, 15).join(", ") || "none") +
+    "\nDescription start: " + video.description.slice(0, 400);
+
+  const ai = await groqAsk(ANALYST_SYSTEM,
+    "Is video ke data se batao ki ye viral kyun nahi hui.\n\nDATA:\n" + facts +
+    "\n\nFormat:\n1) Data kya dikhata hai (2-3 points)\n2) Possible reasons (title, hook, topic, length, upload timing, tags) - har ek 'possible' likho\n" +
+    "3) YouTube Studio me kya check karna hai (impressions CTR, average view duration, traffic sources)\n4) Agli video me 3 fix");
+  return "VIDEO DATA\n" + facts + "\n\nAI ANALYSIS (data-based opinion, guarantee nahi)\n" + ai;
+}
+
+// Weekly research text: last 7 days vs older videos.
+async function weeklyResearchText(channelInput) {
+  const ch = await resolveChannel(channelInput);
+  const videos = await recentVideos(ch, 40);
+  const weekAgo = Date.now() - 7 * 86400000;
+  const thisWeek = videos.filter(v => new Date(v.publishedAt).getTime() >= weekAgo);
+  const older = videos.filter(v => new Date(v.publishedAt).getTime() < weekAgo && v.ageDays >= 2);
+  const med = median(older.map(v => v.viewsPerDay));
+
+  let analytics = "";
+  if (hasOAuth()) {
+    try {
+      const token = await ytAccessToken();
+      const url = new URL("https://youtubeanalytics.googleapis.com/v2/reports");
+      url.searchParams.set("ids", "channel==MINE");
+      url.searchParams.set("startDate", new Date(weekAgo).toISOString().slice(0, 10));
+      url.searchParams.set("endDate", new Date().toISOString().slice(0, 10));
+      url.searchParams.set("metrics", "views,estimatedMinutesWatched,averageViewDuration,subscribersGained");
+      const r = await fetch(url, { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(30000) });
+      const d = await r.json().catch(() => ({}));
+      const row = d.rows?.[0];
+      analytics = r.ok && row
+        ? "Last 7 days (private analytics): views " + row[0] + ", watch minutes " + row[1] + ", avg view duration " + row[2] + "s, subscribers gained " + row[3]
+        : "Private analytics nahi mili: " + (d.error?.message || "no data");
+    } catch (e) {
+      analytics = "Private analytics nahi mili: " + e.message;
     }
   }
-});
 
-app.get("/mcp", (req, res) => {
-  res.status(405).set("Allow", "POST").send("MCP requires POST requests.");
-});
+  const facts = [
+    channelHeader(ch),
+    "Median views/day of older videos: " + Math.round(med),
+    analytics,
+    "",
+    "VIDEOS PUBLISHED IN LAST 7 DAYS (" + thisWeek.length + "):",
+    ...thisWeek.map(videoLine),
+    "",
+    "OLDER VIDEOS (for comparison):",
+    ...older.slice(0, 20).map(videoLine)
+  ].filter(x => x !== undefined).join("\n");
 
-app.use((error, req, res, next) => {
-  console.error(error);
+  const ai = await groqAsk(ANALYST_SYSTEM,
+    "Ye is channel ki 7-din ki research report hai. Sirf neeche ke data se likho.\n\nDATA:\n" + facts +
+    "\n\nFormat:\n1) Is hafte kya chala (topic wise, numbers ke saath)\n2) Kya nahi chala aur possible reason\n" +
+    "3) Kami kahan hai (upload gap, title pattern, length, topic)\n4) Har weak video: 'viral kyu nahi hui' - possible reasons + kya check karna hai\n" +
+    "5) Agle 7 din ke liye 3 topic ideas (sirf wahi jo chal rahe topics se match karein)\n" +
+    "Agar is hafte koi video upload nahi hui to ye saaf likho.");
 
-  if (error instanceof multer.MulterError) {
-    return res.status(413).json({
-      error: "Upload too large or upload limit exceeded",
-      details: error.message
+  return "WEEKLY REPORT - " + new Date().toISOString().slice(0, 10) + "\n\n" + facts + "\n\nAI ANALYSIS (data-based opinion, guarantee nahi)\n" + ai;
+}
+
+async function telegramSend(text) {
+  if (!isSet(TG_TOKEN) || !isSet(TG_CHAT)) return false;
+  for (let i = 0; i < text.length; i += 3800) {
+    const r = await fetch("https://api.telegram.org/bot" + TG_TOKEN + "/sendMessage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: TG_CHAT, text: text.slice(i, i + 3800) }),
+      signal: AbortSignal.timeout(30000)
     });
+    if (!r.ok) throw new Error("Telegram error " + r.status);
+  }
+  return true;
+}
+
+// ---- Comments: draft -> approve -> post ----
+// Drafts live in server memory only. If Render restarts or sleeps they are lost,
+// so post_approved_replies also accepts {commentId, text} directly.
+const replyDrafts = new Map();
+
+async function loadUnrepliedComments(ch, videoId, max = 20) {
+  const params = { part: "snippet", maxResults: 50, order: "time", textFormat: "plainText" };
+  if (videoId) params.videoId = videoId; else params.allThreadsRelatedToChannelId = ch.id;
+  const d = await ytGet("commentThreads", params);
+  const out = [];
+  for (const t of d.items || []) {
+    const top = t.snippet?.topLevelComment?.snippet;
+    if (!top) continue;
+    if (top.authorChannelId?.value === ch.id) continue;      // own comment
+    if (t.snippet.totalReplyCount > 0) continue;              // already has a reply
+    out.push({
+      commentId: t.id,
+      videoId: t.snippet.videoId || top.videoId || videoId || "",
+      author: top.authorDisplayName || "",
+      text: top.textDisplay || top.textOriginal || "",
+      likes: top.likeCount || 0
+    });
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+function parseJsonArray(text) {
+  const m = String(text).match(/\[[\s\S]*\]/);
+  if (!m) throw new Error("AI did not return a JSON list.");
+  return JSON.parse(m[0]);
+}
+
+const RISKY = /(https?:|www\.|\.com|\.in\/|scam|fake|stupid|idiot|hate|fraud|copyright|dislike|sub4sub|subscribe to my|whatsapp|telegram|dm me|\d{10}|bakwas|bekar|gaali)/i;
+const looksSafe = text => text.length <= 200 && !text.includes("?") && !RISKY.test(text);
+
+async function makeReplyDrafts({ channelInput, videoId, max = 15 }) {
+  const ch = await resolveChannel(channelInput);
+  const comments = await loadUnrepliedComments(ch, videoId, Math.min(max, 30));
+  if (!comments.length) return { draft    try {
+      oldData = JSON.parse(await fs.readFile(file, "utf8"));
+    } catch {}
+
+    oldData.push({
+      feedback,
+      createdAt: new Date().toISOString()
+    });
+
+    await fs.writeFile(file, JSON.stringify(oldData, null, 2));
+
+    res.json({
+      status: "OK",
+      message: "Feedback stored temporarily"
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post("/upload", upload.single("file"), (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ error: "file required" });
   }
 
-  res.status(500).json({
-    error: error.message || "Internal server error"
+  res.json({
+    status: "OK",
+    fileId: req.file.filename,
+    originalName: req.file.originalname,
+    sizeBytes: req.file.size,
+    message: "File uploaded to temporary server storage"
   });
 });
 
-app.listen(PORT, () => {
-  console.log(`Jasmeet AI Connect running on port ${PORT}`);
+app.get("/files", async (req, res) => {
+  try {
+    const files = await fs.readdir(UPLOAD_DIR);
+
+    res.json({
+      status: "OK",
+      files
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
 });
+
+app.post("/api/transcribe", upload.single("file"), async (req, res) => {
+  try {
+    if (!requireGroq(res)) return;
+
+    if (!req.file) {
+      return res.status(400).json({ error: "Audio file required" });
+    }
+
+    const transcription = await groq.audio.transcriptions.create({
+      file: await fs.open(req.file.path).then(async handle => {
+        await handle.close();
+        return {
+          path: req.file.path,
+          name: req.file.originalname
+        };
+      }),
+      model: "whisper-large-v3",
+      response_format: "verbose_json"
+    });
+
+    res.json({
+      status: "OK",
+      transcription
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post("/api/analyze-video", upload.single("file"), async (req, res) => {
+  try {
+    if (!requireGroq(res)) return;
+
+    if (!req.file) {
+      return res.status(400).json({ error: "Video file required" });
+    }
+
+    const result = await groqText(`
+Analyze this uploaded video.
+
+Filename: ${req.file.originalname}
+File size: ${req.file.size}
+
+Important: Actual video frames have not been visually sent to the AI.
+Give a preliminary analysis workflow and explain that frame-based analysis requires FFmpeg extraction and a vision model.
+`);
+
+    res.json({
+      status: "OK",
+      analysis: result
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// =====================================================================
+// ===== YouTube channel tools (ADDED - nothing above this was removed) =====
+// Needs these Render Environment Variables (values never go in chat):
+//   YOUTUBE_API_KEY   - reading public channel/video/comment data
+//   YT_CLIENT_ID, YT_CLIENT_SECRET, YT_REFRESH_TOKEN - posting replies + private analytics
+//   YT_CHANNEL        - default channel handle (example: @FactTazic) or channel ID (UC...)
+//   AUTO_REPLY        - ON or OFF (default OFF)
+//   MAX_AUTO_REPLIES  - max automatic replies per run (default 10, hard cap 25)
+//   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID - optional, to receive the weekly report
+// A value of NOT_SET counts as "not set".
+// =====================================================================
+const YT_API_KEY = process.env.YOUTUBE_API_KEY || "";
+const YT_CLIENT_ID = process.env.YT_CLIENT_ID || "";
+const YT_CLIENT_SECRET = process.env.YT_CLIENT_SECRET || "";
+const YT_REFRESH_TOKEN = process.env.YT_REFRESH_TOKEN || "";
+const YT_CHANNEL = process.env.YT_CHANNEL || "";
+const TG_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
+const TG_CHAT = process.env.TELEGRAM_CHAT_ID || "";
+
+const isSet = v => Boolean(v) && String(v).trim() !== "" && String(v).trim() !== "NOT_SET";
+const hasOAuth = () => isSet(YT_CLIENT_ID) && isSet(YT_CLIENT_SECRET) && isSet(YT_REFRESH_TOKEN);
+const autoReplyOn = () => String(process.env.AUTO_REPLY || "OFF").trim().toUpperCase() === "ON";
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+let ytTokenCache = { token: "", expiresAt: 0 };
+
+async function ytAccessToken() {
+  if (!hasOAuth()) {
+    throw new Error("YouTube login is not set: add YT_CLIENT_ID, YT_CLIENT_SECRET and YT_REFRESH_TOKEN in Render.");
+  }
+  if (ytTokenCache.token && Date.now() < ytTokenCache.expiresAt - 60000) return ytTokenCache.token;
+
+  const r = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: YT_CLIENT_ID,
+      client_secret: YT_CLIENT_SECRET,
+      refresh_token: YT_REFRESH_TOKEN,
+      grant_type: "refresh_token"
+    }),
+    signal: AbortSignal.timeout(30000)
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || !d.access_token) {
+    throw new Error("Google login failed: " + (d.error_description || d.error || r.status));
+  }
+  ytTokenCache = { token: d.access_token, expiresAt: Date.now() + Number(d.expires_in || 3600) * 1000 };
+  return ytTokenCache.token;
+}
+
+// GET on the YouTube Data API. Uses the API key when available, else the OAuth login.
+async function ytGet(endpoint, params = {}, forceOAuth = false) {
+  const url = new URL("https://www.googleapis.com/youtube/v3/" + endpoint);
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
+  }
+  const headers = {};
+  if (!forceOAuth && isSet(YT_API_KEY)) {
+    url.searchParams.set("key", YT_API_KEY);
+  } else if (hasOAuth()) {
+    headers.Authorization = "Bearer " + (await ytAccessToken());
+  } else {
+    throw new Error("YOUTUBE_API_KEY is not set in Render.");
+  }
+  const r = await fetch(url, { headers, signal: AbortSignal.timeout(30000) });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error("YouTube API " + r.status + ": " + (data.error?.message || "request failed"));
+  return data;
+}
+
+function parseIsoDuration(iso) {
+  const m = String(iso || "").match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/);
+  if (!m) return 0;
+  return (+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0);
+}
+
+function median(list) {
+  const a = list.filter(n => Number.isFinite(n)).sort((x, y) => x - y);
+  if (!a.length) return 0;
+  const mid = Math.floor(a.length / 2);
+  return a.length % 2 ? a[mid] : (a[mid - 1] + a[mid]) / 2;
+}
+
+async function resolveChannel(input) {
+  const q = String(input || (isSet(YT_CHANNEL) ? YT_CHANNEL : "")).trim();
+  const params = { part: "snippet,contentDetails,statistics" };
+  let forceOAuth = false;
+
+  if (!q) {
+    if (!hasOAuth()) throw new Error("Channel batao (example: @FactTazic) ya Render me YT_CHANNEL set karo.");
+    params.mine = "true";
+    forceOAuth = true;
+  } else if (/^UC[\w-]{22}$/.test(q)) {
+    params.id = q;
+  } else {
+    params.forHandle = q.startsWith("@") ? q : "@" + q;
+  }
+
+  const d = await ytGet("channels", params, forceOAuth);
+  const c = d.items?.[0];
+  if (!c) throw new Error("Channel not found: " + (q || "mine") + ". Handle/ID check karo.");
+  return {
+    id: c.id,
+    title: c.snippet?.title || "",
+    handle: c.snippet?.customUrl || "",
+    uploads: c.contentDetails?.relatedPlaylists?.uploads,
+    subscribers: c.statistics?.hiddenSubscriberCount ? null : Number(c.statistics?.subscriberCount || 0),
+    totalViews: Number(c.statistics?.viewCount || 0),
+    videoCount: Number(c.statistics?.videoCount || 0)
+  };
+}
+
+function normalizeVideo(v) {
+  const published = new Date(v.snippet?.publishedAt || Date.now());
+  const ageDays = Math.max((Date.now() - published.getTime()) / 86400000, 0);
+  const views = Number(v.statistics?.viewCount || 0);
+  return {
+    id: v.id,
+    title: v.snippet?.title || "",
+    description: v.snippet?.description || "",
+    tags: v.snippet?.tags || [],
+    publishedAt: published.toISOString(),
+    ageDays,
+    views,
+    likes: Number(v.statistics?.likeCount || 0),
+    comments: Number(v.statistics?.commentCount || 0),
+    durationSec: parseIsoDuration(v.contentDetails?.duration),
+    viewsPerDay: views / Math.max(ageDays, 1)
+  };
+}
+
+async function videosByIds(ids) {
+  const out = [];
+  for (let i = 0; i < ids.length; i += 50) {
+    const d = await ytGet("videos", { part: "snippet,statistics,contentDetails", id: ids.slice(i, i + 50).join(",") });
+    for (const v of d.items || []) out.push(normalizeVideo(v));
+  }
+  return out;
+}
+
+async function recentVideos(ch, count = 20) {
+  const ids = [];
+  let pageToken = "";
+  while (ids.length < count) {
+    const d = await ytGet("playlistItems", {
+      part: "contentDetails",
+      playlistId: ch.uploads,
+      maxResults: Math.min(50, count - ids.length),
+      pageToken
+    });
+    for (const it of d.items || []) ids.push(it.contentDetails.videoId);
+    if (!d.nextPageToken) break;
+    pageToken = d.nextPageToken;
+  }
+  const videos = await videosByIds(ids);
+  return videos.sort((a, b) => new Date(b.publishedAt) - new Date(a.publishedAt));
+}
+
+const fmtDur = s => Math.floor(s / 60) + "m" + String(s % 60).padStart(2, "0") + "s";
+const fmtDay = iso => iso.slice(0, 10);
+
+function videoLine(v, i) {
+  return (i + 1) + ". [" + fmtDay(v.publishedAt) + "] " + v.title +
+    " | " + v.views + " views | " + Math.round(v.viewsPerDay) + "/day | " +
+    v.likes + " likes | " + v.comments + " comments | " + fmtDur(v.durationSec) +
+    " | id " + v.id;
+}
+
+function channelHeader(ch) {
+  return "Channel: " + ch.title + (ch.handle ? " (" + ch.handle + ")" : "") +
+    " | subscribers: " + (ch.subscribers === null ? "hidden" : ch.subscribers) +
+    " | total views: " + ch.totalViews + " | videos: " + ch.videoCount;
+}
+
+async function analyzeChannelText(channelInput, count = 20) {
+  const ch = await resolveChannel(channelInput);
+  const videos = await recentVideos(ch, count);
+  if (!videos.length) return channelHeader(ch) + "\nIs channel pe abhi koi public video nahi mili.";
+
+  // Videos younger than 2 days are not fair to rank (views still coming in).
+  const ranked = videos.filter(v => v.ageDays >= 2);
+  const med = median(ranked.map(v => v.viewsPerDay));
+  const byPerf = [...ranked].sort((a, b) => b.viewsPerDay - a.viewsPerDay);
+
+  const lines = [];
+  lines.push(channelHeader(ch));
+  lines.push("Videos checked: " + videos.length + " (latest first). Median views/day (videos 2+ days old): " + Math.round(med));
+  lines.push("");
+  lines.push("ALL VIDEOS:");
+  videos.forEach((v, i) => lines.push(videoLine(v, i)));
+  if (byPerf.length >= 2) {
+    lines.push("");
+    lines.push("BEST (views/day):");
+    byPerf.slice(0, 3).forEach((v, i) => lines.push(videoLine(v, i)));
+    lines.push("");
+    lines.push("WEAKEST (views/day):");
+    byPerf.slice(-3).reverse().forEach((v, i) => lines.push(videoLine(v, i)));
+  }
+  lines.push("");
+  lines.push("Note: views, likes, comments public data hain. Retention aur CTR sirf YouTube Studio / private analytics se aate hain.");
+  return lines.join("\n");
+}
+
+async function groqAsk(system, user, temperature = 0.5) {
+  if (!groq) throw new Error("GROQ_API_KEY missing in Render.");
+  const response = await groq.chat.completions.create({
+    model: process.env.GROQ_TEXT_MODEL || "openai/gpt-oss-120b",
+    messages: [
+      { role: "system", content: system },
+      { role: "user", content: user }
+    ],
+    temperature,
+    max_completion_tokens: Number(process.env.GROQ_MAX_TOKENS || 8000)
+  });
+  return response.choices?.[0]?.message?.content || "";
+}
+
+const ANALYST_SYSTEM =
+  "You are a careful YouTube growth analyst for a Hindi/Hinglish fact channel. " +
+  "Use ONLY the numbers and text given to you. Never invent statistics, retention, CTR or reasons that the data does not show. " +
+  "When the data cannot prove a cause, say 'possible reason' and say what to check in YouTube Studio. " +
+  "Write in simple Roman Hinglish, short points, practical.";
+
+// Private analytics for one video (needs yt-analytics.readonly scope). Returns text or a short note.
+async function privateVideoAnalytics(video) {
+  if (!hasOAuth()) return "Private analytics: OAuth set nahi hai, isliye retention nahi dekh paya.";
+  try {
+    const token = await ytAccessToken();
+    const url = new URL("https://youtubeanalytics.googleapis.com/v2/reports");
+    url.searchParams.set("ids", "channel==MINE");
+    url.searchParams.set("startDate", fmtDay(video.publishedAt));
+    url.searchParams.set("endDate", new Date().toISOString().slice(0, 10));
+    url.searchParams.set("metrics", "views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,subscribersGained");
+    url.searchParams.set("filters", "video==" + video.id);
+    const r = await fetch(url, { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(30000) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) return "Private analytics nahi mili: " + (d.error?.message || r.status);
+    const row = d.rows?.[0];
+    if (!row) return "Private analytics: abhi data nahi mila.";
+    return "Private analytics: views " + row[0] + ", watch minutes " + row[1] +
+      ", avg view duration " + row[2] + "s, avg viewed " + Number(row[3]).toFixed(1) + "%, subscribers gained " + row[4];
+  } catch (e) {
+    return "Private analytics nahi mili: " + e.message;
+  }
+}
+
+async function whyNotViralText(videoId, channelInput) {
+  const id = String(videoId || "").trim().replace(/^.*(?:v=|youtu\.be\/|shorts\/)/, "").slice(0, 11);
+  const [video] = await videosByIds([id]);
+  if (!video) throw new Error("Video not found: " + videoId);
+
+  let compare = "Channel comparison available nahi (channel resolve nahi hua).";
+  try {
+    const ch = await resolveChannel(channelInput);
+    const vids = (await recentVideos(ch, 30)).filter(v => v.ageDays >= 2 && v.id !== video.id);
+    const med = median(vids.map(v => v.viewsPerDay));
+    compare = "Channel median views/day (last " + vids.length + " videos): " + Math.round(med) +
+      ". This video: " + Math.round(video.viewsPerDay) + "/day" +
+      (med ? " (" + (video.viewsPerDay / med).toFixed(2) + "x of median)." : ".");
+  } catch (e) {
+    compare = "Channel comparison nahi ho paya: " + e.message;
+  }
+
+  const priv = await privateVideoAnalytics(video);
+  const facts =
+    "Title: " + video.title + "\nPublished: " + fmtDay(video.publishedAt) + " (" + video.ageDays.toFixed(1) + " days ago)" +
+    "\nDuration: " + fmtDur(video.durationSec) + "\nViews: " + video.views + " | Likes: " + video.likes + " | Comments: " + video.comments +
+    "\nViews/day: " + Math.round(video.viewsPerDay) + "\n" + compare + "\n" + priv +
+    "\nTags: " + (video.tags.slice(0, 15).join(", ") || "none") +
+    "\nDescription start: " + video.description.slice(0, 400);
+
+  const ai = await groqAsk(ANALYST_SYSTEM,
+    "Is video ke data se batao ki ye viral kyun nahi hui.\n\nDATA:\n" + facts +
+    "\n\nFormat:\n1) Data kya dikhata hai (2-3 points)\n2) Possible reasons (title, hook, topic, length, upload timing, tags) - har ek 'possible' likho\n" +
+    "3) YouTube Studio me kya check karna hai (impressions CTR, average view duration, traffic sources)\n4) Agli video me 3 fix");
+  return "VIDEO DATA\n" + facts + "\n\nAI ANALYSIS (data-based opinion, guarantee nahi)\n" + ai;
+}
+
+// Weekly research text: last 7 days vs older videos.
+async function weeklyResearchText(channelInput) {
+  const ch = await resolveChannel(channelInput);
+  const videos = await recentVideos(ch, 40);
+  const weekAgo = Date.now() - 7 * 86400000;
+  const thisWeek = videos.filter(v => new Date(v.publishedAt).getTime() >= weekAgo);
+  const older = videos.filter(v => new Date(v.publishedAt).getTime() < weekAgo && v.ageDays >= 2);
+  const med = median(older.map(v => v.viewsPerDay));
+
+  let analytics = "";
+  if (hasOAuth()) {
+    try {
+      const token = await ytAccessToken();
+      const url = new URL("https://youtubeanalytics.googleapis.com/v2/reports");
+      url.searchParams.set("ids", "channel==MINE");
+      url.searchParams.set("startDate", new Date(weekAgo).toISOString().slice(0, 10));
+      url.searchParams.set("endDate", new Date().toISOString().slice(0, 10));
+      url.searchParams.set("metrics", "views,estimatedMinutesWatched,averageViewDuration,subscribersGained");
+      const r = await fetch(url, { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(30000) });
+      const d = await r.json().catch(() => ({}));
+      const row = d.rows?.[0];
+      analytics = r.ok && row
+        ? "Last 7 days (private analytics): views " + row[0] + ", watch minutes " + row[1] + ", avg view duration " + row[2] + "s, subscribers gained " + row[3]
+        : "Private analytics nahi mili: " + (d.error?.message || "no data");
+    } catch (e) {
+      analytics = "Private analytics nahi mili: " + e.message;
+    }
+  }
+
+  const facts = [
+    channelHeader(ch),
+    "Median views/day of older videos: " + Math.round(med),
+    analytics,
+    "",
+    "VIDEOS PUBLISHED IN LAST 7 DAYS (" + thisWeek.length + "):",
+    ...thisWeek.map(videoLine),
+    "",
+    "OLDER VIDEOS (for comparison):",
+    ...older.slice(0, 20).map(videoLine)
+  ].filter(x => x !== undefined).join("\n");
+
+  const ai = await groqAsk(ANALYST_SYSTEM,
+    "Ye is channel ki 7-din ki research report hai. Sirf neeche ke data se likho.\n\nDATA:\n" + facts +
+    "\n\nFormat:\n1) Is hafte kya chala (topic wise, numbers ke saath)\n2) Kya nahi chala aur possible reason\n" +
+    "3) Kami kahan hai (upload gap, title pattern, length, topic)\n4) Har weak video: 'viral kyu nahi hui' - possible reasons + kya check karna hai\n" +
+    "5) Agle 7 din ke liye 3 topic ideas (sirf wahi jo chal rahe topics se match karein)\n" +
+    "Agar is hafte koi video upload nahi hui to ye saaf likho.");
+
+  return "WEEKLY REPORT - " + new Date().toISOString().slice(0, 10) + "\n\n" + facts + "\n\nAI ANALYSIS (data-based opinion, guarantee nahi)\n" + ai;
+}
+
+async function telegramSend(text) {
+  if (!isSet(TG_TOKEN) || !isSet(TG_CHAT)) return false;
+  for (let i = 0; i < text.length; i += 3800) {
+    const r = await fetch("https://api.telegram.org/bot" + TG_TOKEN + "/sendMessage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: TG_CHAT, text: text.slice(i, i + 3800) }),
+      signal: AbortSignal.timeout(30000)
+    });
+    if (!r.ok) throw new Error("Telegram error " + r.status);
+  }
+  return true;
+}
+
+// ---- Comments: draft -> approve -> post ----
+// Drafts live in server memory only. If Render restarts or sleeps they are lost,
+// so post_approved_replies also accepts {commentId, text} directly.
+const replyDrafts = new Map();
+
+async function loadUnrepliedComments(ch, videoId, max = 20) {
+  const params = { part: "snippet", maxResults: 50, order: "time", textFormat: "plainText" };
+  if (videoId) params.videoId = videoId; else params.allThreadsRelatedToChannelId = ch.id;
+  const d = await ytGet("commentThreads", params);
+  const out = [];
+  for (const t of d.items || []) {
+    const top = t.snippet?.topLevelComment?.snippet;
+    if (!top) continue;
+    if (top.authorChannelId?.value === ch.id) continue;      // own comment
+    if (t.snippet.totalReplyCount > 0) continue;              // already has a reply
+    out.push({
+      commentId: t.id,
+      videoId: t.snippet.videoId || top.videoId || videoId || "",
+      author: top.authorDisplayName || "",
+      text: top.textDisplay || top.textOriginal || "",
+      likes: top.likeCount || 0
+    });
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+function parseJsonArray(text) {
+  const m = String(text).match(/\[[\s\S]*\]/);
+  if (!m) throw new Error("AI did not return a JSON list.");
+  return JSON.parse(m[0]);
+}
+
+const RISKY = /(https?:|www\.|\.com|\.in\/|scam|fake|stupid|idiot|hate|fraud|copyright|dislike|sub4sub|subscribe to my|whatsapp|telegram|dm me|\d{10}|bakwas|bekar|gaali)/i;
+const looksSafe = text => text.length <= 200 && !text.includes("?") && !RISKY.test(text);
+
+async function makeReplyDrafts({ channelInput, videoId, max = 15 }) {
+  const ch = await resolveChannel(channelInput);
+  const comments = await loadUnrepliedComments(ch, videoId, Math.min(max, 30));
+  if (!comments.length) return { draft
